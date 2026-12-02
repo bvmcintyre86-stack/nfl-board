@@ -800,8 +800,21 @@
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
       <button id="saveWeekResultsBtn">Save this week's results</button>
       <button id="exportResultsCsvBtn">Export full history to CSV</button>
+      <button id="backupResultsBtn" title="Downloads your saved weeks as a file. Keep it somewhere safe (or put it in the repo) in case this browser's data gets cleared.">Back up history</button>
+      <button id="restoreResultsBtn" title="Adds weeks from a backup file. Weeks you already have (same label) are skipped.">Restore from backup</button>
+      <input type="file" id="restoreResultsFile" accept=".json" style="display:none;">
       <span class="sub" id="resultsSummaryLine"></span>
     </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:14px;">
+      <label class="sub" for="ownContestSel">Proj Own learns from:</label>
+      <select id="ownContestSel">
+        <option value="SE">Single-Entry (Fade)</option>
+        <option value="LME">Small Multi-Entry (Monster)</option>
+        <option value="MME">Large-Field (Blitz / Milly)</option>
+      </select>
+      <span class="sub" id="ownContestNote"></span>
+    </div>
+    <details id="rebuiltHistoryBox" style="margin-bottom:14px;"><summary class="sub" id="rebuiltHistorySummary">Rebuilt 2025&ndash;26 history: loading&hellip;</summary><div id="rebuiltHistoryView" style="overflow-x:auto;"></div></details>
     <div id="resultsHistoryView"></div>
   </section>
 </div><!-- /optView -->
@@ -1021,6 +1034,8 @@
   // timestamp, which platform/mode it was, and every player who had actual
   // points and/or ownership entered at save time.
   var resultsHistory = [];
+  var rebuiltHistory = [];          // 2025-26 slates rebuilt from FD contest files (results_history_rebuilt.json in the repo; read-only)
+  var ownContest = 'SE';             // which contest's ownership the Proj Own model learns: SE / LME / MME
   function emptyLineup(){ var l={}; activeSLOT_DEFS.forEach(function(s){l[s.key]=null;}); return l; }
   var lineups    = [emptyLineup()];
   var activeIdx  = 0;
@@ -5315,6 +5330,7 @@
           return d;
         })(),
         resultsHistory: resultsHistory,
+        ownContest: ownContest,
         // Also persist any actual/ownership values entered but not yet
         // saved into history, keyed by id, so an in-progress week's data
         // entry survives a refresh even before you click "Save week".
@@ -5535,6 +5551,7 @@
       loadMarketScope(platform, slateMode);
 
       resultsHistory = state.resultsHistory || [];
+      if (state.ownContest) ownContest = state.ownContest;
       if (state.pendingResults && state.pendingResults.length){
         var pendingById = {};
         state.pendingResults.forEach(function(r){ pendingById[r.id] = r; });
@@ -7621,6 +7638,7 @@
   // Backtested leave-one-slate-out on the model's own history; the result is shown in the column tooltip.
   // It only knows what the projections know - a late injury it was never told about will still be missed.
   // ═══════════════════════════════════════════════════════════════════════
+  var OWN_CONTEST_NAMES = { SE: 'Single-Entry (Fade)', LME: 'Small Multi-Entry (Monster)', MME: 'Large-Field (Blitz/Milly)' };
   var OWN_MIN_SLATES = 3, OWN_LAMBDA = 3, OWN_POS = ['QB', 'RB', 'WR', 'TE'];
   var ownModelCache = { key: null, model: null };
   function ownZ(arr){
@@ -7700,15 +7718,17 @@
   // Training slates: saved Main-slate results for this platform that actually had ownership imported.
   function ownTrainingSlates(){
     var out = [];
-    (resultsHistory || []).forEach(function(en){
+    (resultsHistory || []).concat(rebuiltHistory || []).forEach(function(en){
       if (!en || (en.mode !== 'main' && en.mode != null) || en.platform !== platform || !en.players) return;
+      if (en.contestType && en.contestType !== ownContest) return;   // weeks saved without a contest type count for every type
       var withOwn = en.players.filter(function(p){ return p.ownership != null; });
       if (withOwn.length < 25) return;                       // ownership was never imported for this slate
       var teams = {}; withOwn.forEach(function(p){ teams[p.team] = true; });
       var rows = [];
       en.players.forEach(function(p){
         if (!teams[p.team] || !(p.salary > 0)) return;       // teams with nobody drafted = not on the slate
-        var proj = p.combined;                               // market-based projection only (Unabated and/or prediction markets)
+        // Market-based projection when it was saved; rebuilt slates (no market history) use the point-in-time Model / season avg.
+        var proj = p.combined > 0 ? p.combined : p.rebuiltProj;
         if (!(proj > 0)) return;
         rows.push({ position: p.position, salary: p.salary, proj: proj, own: p.ownership != null ? p.ownership : 0 });
       });
@@ -7720,7 +7740,7 @@
   }
   function ownModel(){
     var slates = ownTrainingSlates();
-    var key = platform + '|' + slates.length + '|' + slates.reduce(function(a, sl){ return a + sl.rows.length; }, 0);
+    var key = platform + '|' + ownContest + '|' + slates.length + '|' + slates.reduce(function(a, sl){ return a + sl.rows.length; }, 0);
     if (ownModelCache.key === key) return ownModelCache.model;
     var model = { n: slates.length, fit: null, mae: null, corr: null, top5: null };
     if (slates.length >= OWN_MIN_SLATES){
@@ -7747,7 +7767,7 @@
     var ok = m.fit && slateMode === 'main';   // short slates concentrate ownership differently - no projection there
     if (th){
       th.title = slateMode !== 'main' ? 'Projected ownership is only built for the regular Main Slate - short slates (like Thanksgiving) and Single Game concentrate ownership differently. Enter Own % from the contest page instead.' : ok
-        ? 'Projected ownership for players with a market or prediction projection, learned from ' + m.n + ' saved ' + platform.toUpperCase() + ' slates with imported contest ownership. Backtest on those slates (each predicted from the others): average miss ' + m.mae.toFixed(1) + ' pts, rank correlation ' + m.corr.toFixed(2) + ', ' + Math.round(m.top5 * 100) + '% of the real top-5 found. Uses your saved projections, so it improves as you save more slates.'
+        ? 'Projected ownership for players with a market or prediction projection, learned from ' + m.n + ' ' + platform.toUpperCase() + ' ' + OWN_CONTEST_NAMES[ownContest] + ' slates with contest ownership. Backtest on those slates (each predicted from the others): average miss ' + m.mae.toFixed(1) + ' pts, rank correlation ' + m.corr.toFixed(2) + ', ' + Math.round(m.top5 * 100) + '% of the real top-5 found. Uses your saved projections, so it improves as you save more slates.'
         : 'Projected ownership needs ' + OWN_MIN_SLATES + ' saved ' + platform.toUpperCase() + ' Main slates with ownership imported (you have ' + m.n + '). Save each slate to Results History after importing the contest results file.';
     }
     var list = [], ref = [];
@@ -9602,6 +9622,64 @@
   // left defined but unused, in case it's wanted again later.
   document.getElementById('exportCsvBtn').addEventListener('click', exportCSV);
   document.getElementById('exportResultsCsvBtn').addEventListener('click', exportResultsCSV);
+  document.getElementById('backupResultsBtn').addEventListener('click', function(){
+    if (!resultsHistory.length){ alert('No saved weeks to back up yet.'); return; }
+    var blob = new Blob([JSON.stringify({ app: 'slate-iq', kind: 'resultsHistory', savedAt: Date.now(), entries: resultsHistory })], { type: 'application/json' });
+    var url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url; a.download = 'slate_iq_results_backup_' + new Date().toISOString().slice(0, 10) + '.json';
+    document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+  });
+  document.getElementById('restoreResultsBtn').addEventListener('click', function(){ document.getElementById('restoreResultsFile').click(); });
+  document.getElementById('restoreResultsFile').addEventListener('change', function(){
+    var f = this.files && this.files[0]; if (!f) return; var input = this;
+    var rd = new FileReader();
+    rd.onload = function(){
+      try {
+        var d = JSON.parse(rd.result), list = Array.isArray(d) ? d : (d.entries || []);
+        var have = {}; resultsHistory.forEach(function(e){ have[e.weekLabel + '|' + e.platform + '|' + e.mode] = true; });
+        var added = 0;
+        list.forEach(function(e){ if (e && e.players && !have[e.weekLabel + '|' + e.platform + '|' + e.mode]){ resultsHistory.push(e); added++; } });
+        saveState(); ownModelCache.key = null; renderResultsHistory(); renderTable();
+        alert('Restored ' + added + ' week' + (added === 1 ? '' : 's') + (list.length - added ? ' (' + (list.length - added) + ' already saved, skipped)' : '') + '.');
+      } catch(e){ alert('Could not read that backup file: ' + e.message); }
+      input.value = '';
+    };
+    rd.readAsText(f);
+  });
+  (function(){
+    var sel = document.getElementById('ownContestSel');
+    sel.value = ownContest;
+    sel.addEventListener('change', function(){ ownContest = sel.value; ownModelCache.key = null; saveState(); renderTable(); renderOwnContestNote(); });
+  })();
+  function renderOwnContestNote(){
+    var el = document.getElementById('ownContestNote'); if (!el) return;
+    var m = ownModel();
+    el.textContent = m.fit ? m.n + ' slates; backtest miss ' + m.mae.toFixed(1) + ' pts, rank corr ' + m.corr.toFixed(2) + ', top-5 hit ' + Math.round(m.top5 * 100) + '%'
+                           : m.n + ' slates (needs ' + OWN_MIN_SLATES + ')';
+  }
+  function renderRebuiltHistory(){
+    var sum = document.getElementById('rebuiltHistorySummary'), view = document.getElementById('rebuiltHistoryView');
+    if (!sum || !view) return;
+    if (!rebuiltHistory.length){ sum.textContent = 'Rebuilt 2025-26 history: not found (results_history_rebuilt.json in the repo).'; view.innerHTML = ''; return; }
+    sum.textContent = 'Rebuilt 2025-26 history: ' + rebuiltHistory.length + ' FD slates from contest files (projections rebuilt from games played before each week). Used to train Proj Own.';
+    var rows = rebuiltHistory.slice().sort(function(a, b){ return (b.season - a.season) || (b.week - a.week) || (a.contestType < b.contestType ? -1 : 1); }).map(function(e){
+      var ps = e.players.filter(function(p){ return p.rebuiltProj != null; });
+      var err = ps.length ? ps.reduce(function(a, p){ return a + Math.abs(p.actualPts - p.rebuiltProj); }, 0) / ps.length : null;
+      var top = e.players.slice().sort(function(a, b){ return b.ownership - a.ownership; })[0];
+      return '<tr><td style="text-align:left;">' + e.weekLabel + '</td><td class="num">' + e.players.length + '</td><td class="num">' + ps.length + '</td><td class="num">' + (err != null ? err.toFixed(1) : '—') +
+        '</td><td style="text-align:left;">' + (top ? top.name + ' ' + top.ownership.toFixed(1) + '%' : '') + '</td></tr>';
+    }).join('');
+    view.innerHTML = '<table style="width:100%;"><thead><tr><th style="text-align:left;">Slate</th><th>Drafted players</th><th>With projection</th><th>Rebuilt proj |err|</th><th style="text-align:left;">Most owned</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+  (function loadRebuiltHistory(){
+    if (location.protocol === 'file:' || typeof fetch !== 'function'){ renderRebuiltHistory(); return; }
+    fetch('results_history_rebuilt.json', { cache: 'no-cache' }).then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }).then(function(d){
+      rebuiltHistory = (d && (Array.isArray(d) ? d : d.entries)) || [];
+      ownModelCache.key = null;
+      renderRebuiltHistory(); renderOwnContestNote();
+      if (players.length) renderTable();
+    });
+  })();
   document.getElementById('importDkResultsBtn').addEventListener('click', function(){
     document.getElementById('dkResultsFile').click();
   });

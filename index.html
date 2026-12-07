@@ -7761,13 +7761,122 @@
     ownModelCache = { key: key, model: model };
     return model;
   }
+
+  // ── Single Game projected ownership (FanDuel MVP + 5 FLEX) ──
+  // Separate from the Main Slate model: the whole two-team pool is compared together (not by position), and two
+  // things are learned - overall ownership (all 6 spots, sums to 600%) and MVP ownership (sums to 100%).
+  // Contest types: SE = single-entry-style contests pooled (Fade / Read Option / Gunslinger / small Blitz), LME = Monster.
+  var SG_POS = ['QB', 'RB', 'WR', 'TE', 'K', 'DEF'], ownSgCache = { key: null, model: null };
+  function sgContest(){ return ownContest === 'SE' ? 'SE' : 'LME'; }
+  function ownFeaturesSG(list){
+    var n = list.length, proj = list.map(function(x){ return x.proj; }), sal = list.map(function(x){ return x.salary; });
+    var val = list.map(function(x){ return x.proj / (x.salary / 1000); });
+    var zp = ownZ(proj), zv = ownZ(val).map(function(v){ return Math.max(-2.5, Math.min(3, v)); }), zs = ownZ(sal);
+    var rankOf = function(a){ var o = a.map(function(_, i){ return i; }).sort(function(x, y){ return a[y] - a[x]; }), r = new Array(n); o.forEach(function(i, k){ r[i] = k; }); return r; };
+    var pr = rankOf(proj), sr = rankOf(sal), d = Math.max(n - 1, 1);
+    return list.map(function(x, i){
+      var ps = x.position;
+      return [1, ps === 'RB' ? 1 : 0, ps === 'WR' ? 1 : 0, ps === 'TE' ? 1 : 0, ps === 'K' ? 1 : 0, ps === 'DEF' ? 1 : 0,
+              zp[i], zp[i] * zp[i], zv[i], zv[i] * zv[i], zs[i], pr[i] / d, sr[i] / d,
+              pr[i] === 0 ? 1 : 0, (pr[i] === 1 || pr[i] === 2) ? 1 : 0, pr[i] < 6 ? 1 : 0,
+              ps === 'QB' ? zp[i] : 0, (ps === 'K' || ps === 'DEF') ? zp[i] : 0];
+    });
+  }
+  function ownFitSG(slates, key){
+    var X = [], y = [];
+    slates.forEach(function(sl){
+      var F = ownFeaturesSG(sl.rows);
+      sl.rows.forEach(function(r, i){ var o = Math.max(0.003, Math.min(0.97, r[key] / 100)); X.push(F[i]); y.push(Math.log(o / (1 - o))); });
+    });
+    var dd = X[0].length, A = [], b = new Array(dd).fill(0), j, k;
+    for (j = 0; j < dd; j++){ A.push(new Array(dd).fill(0)); A[j][j] = j === 0 ? 1e-6 : OWN_LAMBDA; }
+    X.forEach(function(row, r){ for (j = 0; j < dd; j++){ b[j] += row[j] * y[r]; for (k = 0; k < dd; k++) A[j][k] += row[j] * row[k]; } });
+    return ownSolve(A, b);
+  }
+  // total: 600 for overall ownership, 100 for MVP (what the contest's percentages add up to)
+  function ownPredictSG(w, list, total){
+    var raw = ownFeaturesSG(list).map(function(f){ var z = 0; for (var j = 0; j < f.length; j++) z += f[j] * w[j]; return 100 / (1 + Math.exp(-z)); });
+    var sum = raw.reduce(function(a, v){ return a + v; }, 0);
+    return raw.map(function(v){ return sum ? Math.min(total === 100 ? 95 : 98, v * total / sum) : v; });
+  }
+  function ownTrainingSlatesSG(){
+    var out = [], ct = sgContest();
+    (resultsHistory || []).concat(rebuiltHistory || []).forEach(function(en){
+      if (!en || en.mode !== 'sg' || en.platform !== platform || !en.players) return;
+      if (en.contestType && en.contestType !== ct) return;
+      if (en.players.filter(function(p){ return p.ownership != null; }).length < 10) return;
+      var rows = [];
+      en.players.forEach(function(p){
+        if (!(p.salary > 0) || SG_POS.indexOf(p.position) < 0) return;
+        var proj = p.combined > 0 ? p.combined : (p.rebuiltProj != null ? p.rebuiltProj : p.model);
+        if (!(proj > 0)) return;
+        rows.push({ position: p.position, salary: p.salary, proj: proj, own: p.ownership || 0, mvp: p.mvpOwnership || 0 });
+      });
+      if (rows.length >= 12) out.push({ label: en.weekLabel, rows: rows });
+    });
+    return out;
+  }
+  function ownModelSG(){
+    var slates = ownTrainingSlatesSG();
+    var key = platform + '|' + sgContest() + '|' + slates.length + '|' + slates.reduce(function(a, sl){ return a + sl.rows.length; }, 0);
+    if (ownSgCache.key === key) return ownSgCache.model;
+    var model = { n: slates.length, w: null, wMvp: null, mae: null, corr: null, top5: null, maeMvp: null, corrMvp: null, top3Mvp: null };
+    if (slates.length >= OWN_MIN_SLATES){
+      try {
+        model.w = ownFitSG(slates, 'own'); model.wMvp = ownFitSG(slates, 'mvp');
+        var st = { own: [[], [], []], mvp: [[], [], []] };
+        slates.forEach(function(sl, i){
+          var rest = slates.filter(function(_, j){ return j !== i; });
+          [['own', 600, 5], ['mvp', 100, 3]].forEach(function(cfg){
+            var k = cfg[0], act = sl.rows.map(function(r){ return r[k]; });
+            var tot = act.reduce(function(a, v){ return a + v; }, 0);      // drafted players only in rebuilt slates
+            var pr = ownPredictSG(ownFitSG(rest, k), sl.rows, tot || cfg[1]);
+            st[k][0].push(act.reduce(function(a, v, q){ return a + Math.abs(v - pr[q]); }, 0) / act.length);
+            st[k][1].push(ownCorr(act, pr));
+            var ta = act.map(function(_, q){ return q; }).sort(function(x, y){ return act[y] - act[x]; }).slice(0, cfg[2]);
+            var tp = pr.map(function(_, q){ return q; }).sort(function(x, y){ return pr[y] - pr[x]; }).slice(0, cfg[2]);
+            st[k][2].push(ta.filter(function(q){ return tp.indexOf(q) >= 0; }).length / cfg[2]);
+          });
+        });
+        var avg = function(a){ return a.reduce(function(x, y){ return x + y; }, 0) / a.length; };
+        model.mae = avg(st.own[0]); model.corr = avg(st.own[1]); model.top5 = avg(st.own[2]);
+        model.maeMvp = avg(st.mvp[0]); model.corrMvp = avg(st.mvp[1]); model.top3Mvp = avg(st.mvp[2]);
+      } catch(e){ console.warn('single game ownership model failed', e); model.w = null; }
+    }
+    ownSgCache = { key: key, model: model };
+    return model;
+  }
+  function ownProjectPoolSG(){
+    var m = ownModelSG(), th = document.querySelector('th[data-key="projOwn"]'), ok = !!m.w;
+    var cname = sgContest() === 'SE' ? 'Single-Entry' : 'Monster';
+    if (th){
+      th.title = ok
+        ? 'Single Game projected ownership (' + cname + '), learned from ' + m.n + ' saved single-game slates. Overall: average miss ' + m.mae.toFixed(1) + ' pts, rank correlation ' + m.corr.toFixed(2) + ', ' + Math.round(m.top5 * 100) + '% of the real top-5 found. MVP: average miss ' + m.maeMvp.toFixed(1) + ', rank correlation ' + m.corrMvp.toFixed(2) + ', ' + Math.round(m.top3Mvp * 100) + '% of the real top-3 found. Overall adds to 600% (6 spots), MVP to 100%.'
+        : 'Single Game projected ownership needs ' + OWN_MIN_SLATES + ' saved ' + cname + ' single-game slates (you have ' + m.n + ').';
+    }
+    var list = [], ref = [];
+    players.forEach(function(p){
+      p.projOwn = null; p.projMvpOwn = null;
+      if (!ok || !(p.salary > 0) || isOut(p) || SG_POS.indexOf(p.position) < 0) return;
+      var cmp = combinedMarketProjection(p), mdl = cmp ? null : modelProjection(p);
+      var proj = cmp ? cmp.fp : (mdl ? mdl.fp : (p.fppg || 0));   // kickers usually have no market number: FD average
+      if (!(proj > 0)) return;
+      list.push({ position: p.position, salary: p.salary, proj: proj }); ref.push(p);
+    });
+    if (!ok || list.length < 8) return;
+    var po = ownPredictSG(m.w, list, 600), pm = ownPredictSG(m.wMvp, list, 100);
+    ref.forEach(function(p, i){ p.projOwn = Math.round(po[i] * 10) / 10; p.projMvpOwn = Math.round(pm[i] * 10) / 10; });
+  }
   window.__ownEngine = { fit: ownFit, predict: ownPredict, corr: ownCorr };
   // Sets p.projOwn on every pool player (null when there is not enough history yet).
   function ownProjectPool(){
+    try { renderOwnContestNote(); } catch(e){}
+    if (slateMode === 'sg') return ownProjectPoolSG();
+    players.forEach(function(p){ p.projMvpOwn = null; });
     var m = ownModel(), th = document.querySelector('th[data-key="projOwn"]');
     var ok = m.fit && slateMode === 'main';   // short slates concentrate ownership differently - no projection there
     if (th){
-      th.title = slateMode !== 'main' ? 'Projected ownership is only built for the regular Main Slate - short slates (like Thanksgiving) and Single Game concentrate ownership differently. Enter Own % from the contest page instead.' : ok
+      th.title = slateMode !== 'main' ? 'Projected ownership is built for the Main Slate and Single Game - short slates (like Thanksgiving) ownership differently. Enter Own % from the contest page instead.' : ok
         ? 'Projected ownership for players with a market or prediction projection, learned from ' + m.n + ' ' + platform.toUpperCase() + ' ' + OWN_CONTEST_NAMES[ownContest] + ' slates with contest ownership. Backtest on those slates (each predicted from the others): average miss ' + m.mae.toFixed(1) + ' pts, rank correlation ' + m.corr.toFixed(2) + ', ' + Math.round(m.top5 * 100) + '% of the real top-5 found. Uses your saved projections, so it improves as you save more slates.'
         : 'Projected ownership needs ' + OWN_MIN_SLATES + ' saved ' + platform.toUpperCase() + ' Main slates with ownership imported (you have ' + m.n + '). Save each slate to Results History after importing the contest results file.';
     }
@@ -8003,7 +8112,7 @@
             })()+
           '</div>'+
         '</td>'+
-        '<td class="num" style="'+(p.projOwn != null && p.projOwn >= 30 ? 'color:var(--gold);font-weight:700;' : (p.projOwn == null ? 'color:var(--muted);' : ''))+'">'+(p.projOwn != null ? p.projOwn.toFixed(1)+'%' : '—')+'</td>'+
+        '<td class="num" style="'+(p.projOwn != null && p.projOwn >= 30 ? 'color:var(--gold);font-weight:700;' : (p.projOwn == null ? 'color:var(--muted);' : ''))+'">'+(p.projOwn != null ? p.projOwn.toFixed(1)+'%' : '—')+(p.projMvpOwn != null ? '<div style="font-size:10px;color:var(--muted);font-weight:400;" title="Projected MVP ownership">MVP '+p.projMvpOwn.toFixed(1)+'%</div>' : '')+'</td>'+
         '<td><div style="display:flex;align-items:center;justify-content:center;gap:3px;"><input type="number" step="0.1" min="0" max="100" class="row-result-input" data-own-id="'+p.id+'" value="'+(p.ownership!=null?p.ownership:'')+'" style="width:60px;text-align:center;" placeholder="—"><span>%</span></div></td>'+
         '<td class="mvp-own-cell"><div style="display:flex;align-items:center;justify-content:center;gap:3px;"><input type="number" step="0.1" min="0" max="100" class="row-result-input" data-mvp-own-id="'+p.id+'" value="'+(p.mvpOwnership!=null?p.mvpOwnership:'')+'" style="width:60px;text-align:center;" placeholder="—"><span>%</span></div></td>'+
         '<td><button class="tp-add-btn'+(topPlayers[p.id]?' in-tp':'')+'" data-tp-id="'+p.id+'">'+(topPlayers[p.id]?'★ Starred':'☆ Star')+'</button></td>'+
@@ -9250,7 +9359,7 @@
         results.data.forEach(function(row){ if (row['Contest Info']) cInfo[row['Contest Info'].toString().trim()] = (row['Contest Value'] || '').toString().trim(); });
         var maxE = parseInt(cInfo['Max Entries Per User'], 10);
         lastImportedContest = isNaN(maxE) ? null : {
-          type: maxE <= 1 ? 'SE' : (maxE <= 20 ? 'LME' : 'MME'),
+          type: slateMode === 'sg' ? (maxE <= 3 ? 'SE' : 'LME') : (maxE <= 1 ? 'SE' : (maxE <= 20 ? 'LME' : 'MME')),
           name: cInfo['Contest Name'] || '', start: cInfo['Start Time'] || ''
         };
         results.data.forEach(function(row){
@@ -9661,10 +9770,16 @@
   (function(){
     var sel = document.getElementById('ownContestSel');
     sel.value = ownContest;
-    sel.addEventListener('change', function(){ ownContest = sel.value; ownModelCache.key = null; saveState(); renderTable(); renderOwnContestNote(); });
+    sel.addEventListener('change', function(){ ownContest = sel.value; ownModelCache.key = null; ownSgCache.key = null; saveState(); renderTable(); renderOwnContestNote(); });
   })();
   function renderOwnContestNote(){
     var el = document.getElementById('ownContestNote'); if (!el) return;
+    if (slateMode === 'sg'){
+      var ms = ownModelSG();
+      el.textContent = 'Single Game (' + (sgContest() === 'SE' ? 'Single-Entry' : 'Monster') + '): ' + (ms.w ? ms.n + ' slates; overall miss ' + ms.mae.toFixed(1) + ' pts, rank corr ' + ms.corr.toFixed(2) + '; MVP miss ' + ms.maeMvp.toFixed(1) + ', rank corr ' + ms.corrMvp.toFixed(2) : ms.n + ' slates (needs ' + OWN_MIN_SLATES + ')') +
+        (ownContest === 'MME' ? '. Single Game has no large-field type here, so Monster is used.' : '');
+      return;
+    }
     var m = ownModel();
     el.textContent = m.fit ? m.n + ' slates; backtest miss ' + m.mae.toFixed(1) + ' pts, rank corr ' + m.corr.toFixed(2) + ', top-5 hit ' + Math.round(m.top5 * 100) + '%'
                            : m.n + ' slates (needs ' + OWN_MIN_SLATES + ')';
@@ -9687,7 +9802,7 @@
     if (location.protocol === 'file:' || typeof fetch !== 'function'){ renderRebuiltHistory(); return; }
     fetch('results_history_rebuilt.json', { cache: 'no-cache' }).then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; }).then(function(d){
       rebuiltHistory = (d && (Array.isArray(d) ? d : d.entries)) || [];
-      ownModelCache.key = null;
+      ownModelCache.key = null; ownSgCache.key = null;
       renderRebuiltHistory(); renderOwnContestNote();
       if (players.length) renderTable();
     });
@@ -9712,7 +9827,7 @@
       alert('No players have Actual points entered yet - fill those in first, in the Player Pool table above.');
       return;
     }
-    var ct = slateMode === 'main' ? lastImportedContest : null;
+    var ct = (slateMode === 'main' || slateMode === 'sg') ? lastImportedContest : null;
     var wkSel = document.getElementById('unabatedWeek'), wkTxt = 'Week ' + (wkSel && wkSel.value ? wkSel.value.replace(/\D+/g, '') : '?');
     var suggested = ct ? (new Date().getFullYear() + ' ' + wkTxt + ' - ' + OWN_CONTEST_NAMES[ct.type]).replace(/\s+/g, ' ') : '';
     var label = prompt('Label this week (e.g. "2026 Week 1 - SEA@NE Single Game"):', suggested);
@@ -9765,7 +9880,7 @@
     resultsHistory.push(entry);
     saveState();
     renderResultsHistory();
-    ownModelCache.key = null; renderOwnContestNote();
+    ownModelCache.key = null; ownSgCache.key = null; renderOwnContestNote();
     setMsg('Saved "' + entry.weekLabel + '" to results history (' + entry.players.length + ' players' + (ct ? ', ' + OWN_CONTEST_NAMES[ct.type] : '') + ').');
   });
   document.getElementById('loadUnabatedBtn').addEventListener('click', loadUnabated);

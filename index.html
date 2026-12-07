@@ -1035,6 +1035,7 @@
   // points and/or ownership entered at save time.
   var resultsHistory = [];
   var rebuiltHistory = [];          // 2025-26 slates rebuilt from FD contest files (results_history_rebuilt.json in the repo; read-only)
+  var lastImportedContest = null;     // {type, name, start} from the most recent contest-results import
   var ownContest = 'SE';             // which contest's ownership the Proj Own model learns: SE / LME / MME
   function emptyLineup(){ var l={}; activeSLOT_DEFS.forEach(function(s){l[s.key]=null;}); return l; }
   var lineups    = [emptyLineup()];
@@ -9159,9 +9160,10 @@
         mkt: sourceAccuracy(entry.players, 'mktDelta'),
         kalshi: sourceAccuracy(entry.players, 'kalshiDelta'),
         polymkt: sourceAccuracy(entry.players, 'polymktDelta'),
-        combined: sourceAccuracy(entry.players, 'combinedDelta')
+        combined: sourceAccuracy(entry.players, 'combinedDelta'),
+        model: sourceAccuracy(entry.players, 'modelDelta')
       };
-      var accLabels = { mkt: 'Mkt', kalshi: 'Kalshi', polymkt: 'Polymkt', combined: 'Combined' };
+      var accLabels = { model: 'Model', mkt: 'Mkt', kalshi: 'Kalshi', polymkt: 'Polymkt', combined: 'Combined' };
       var summarySpans = Object.keys(acc).filter(function(k){ return acc[k]; }).map(function(k){
         return '<span class="sub" title="Bias: '+(acc[k].avgBias>0?'+':'')+acc[k].avgBias.toFixed(1)+' over '+acc[k].n+' players">'+accLabels[k]+' |err|: <strong>'+acc[k].avgAbsErr.toFixed(1)+'</strong></span>';
       }).join('');
@@ -9173,7 +9175,8 @@
           '<td style="text-align:left;">'+p.name+'</td>' +
           '<td class="pos-pill">'+p.position+'</td>' +
           '<td class="mono">'+p.team+'</td>' +
-          '<td class="num">'+p.actualPts.toFixed(1)+'</td>' +
+          '<td class="num">'+(p.actualPts!=null?p.actualPts.toFixed(1):'—')+'</td>' +
+          '<td class="num">'+(p.model!=null?p.model.toFixed(1):'—')+'</td>' +
           '<td class="num">'+(p.mkt!=null?p.mkt.toFixed(1):'—')+'</td>' +
           '<td class="num">'+(p.kalshi!=null?p.kalshi.toFixed(1):'—')+'</td>' +
           '<td class="num">'+(p.polymkt!=null?p.polymkt.toFixed(1):'—')+'</td>' +
@@ -9187,14 +9190,14 @@
 
       return '<div style="border:1px solid var(--line);border-radius:8px;margin-bottom:12px;overflow:hidden;">' +
         '<div data-rh-toggle="'+idx+'" style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:var(--panel-2);cursor:pointer;flex-wrap:wrap;gap:8px;">' +
-          '<div><strong>'+entry.weekLabel+'</strong> <span class="sub" style="margin-left:8px;">'+new Date(entry.savedAt).toLocaleDateString()+' &middot; '+entry.platform.toUpperCase()+' '+(entry.mode==='sg'?'Single Game':'Main Slate')+' &middot; '+entry.players.length+' players</span></div>' +
+          '<div><strong>'+entry.weekLabel+'</strong> <span class="sub" style="margin-left:8px;">'+new Date(entry.savedAt).toLocaleDateString()+' &middot; '+entry.platform.toUpperCase()+' '+(entry.mode==='sg'?'Single Game':'Main Slate')+(entry.contestType?' &middot; '+OWN_CONTEST_NAMES[entry.contestType]:'')+' &middot; '+entry.players.length+' players</span></div>' +
           '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">' +
             summarySpans +
             '<button data-rh-delete="'+idx+'" style="color:#c00;padding:4px 10px;">Delete</button>' +
           '</div>' +
         '</div>' +
         '<div id="rh-body-'+idx+'" style="display:none;padding:10px 14px;overflow-x:auto;">' +
-          '<table style="width:100%;"><thead><tr><th style="text-align:left;">Player</th><th>Pos</th><th>Team</th><th>Actual</th><th>Mkt</th><th>Kalshi</th><th>Polymkt</th><th>Combined</th><th>Mkt &Delta;</th><th>Combined &Delta;</th><th>Own %</th>'+(entry.mode==='sg'?'<th>MVP Own %</th>':'')+'</tr></thead><tbody>'+detailRows+'</tbody></table>' +
+          '<table style="width:100%;"><thead><tr><th style="text-align:left;">Player</th><th>Pos</th><th>Team</th><th>Actual</th><th>Model</th><th>Mkt</th><th>Kalshi</th><th>Polymkt</th><th>Combined</th><th>Mkt &Delta;</th><th>Combined &Delta;</th><th>Own %</th>'+(entry.mode==='sg'?'<th>MVP Own %</th>':'')+'</tr></thead><tbody>'+detailRows+'</tbody></table>' +
         '</div>' +
       '</div>';
     }).join('');
@@ -9243,6 +9246,13 @@
       skipEmptyLines: true,
       complete: function(results){
         var byPlayer = {}; // normalized name -> { roles: {ROLE: {own, fpts}}, displayName }
+        var cInfo = {};
+        results.data.forEach(function(row){ if (row['Contest Info']) cInfo[row['Contest Info'].toString().trim()] = (row['Contest Value'] || '').toString().trim(); });
+        var maxE = parseInt(cInfo['Max Entries Per User'], 10);
+        lastImportedContest = isNaN(maxE) ? null : {
+          type: maxE <= 1 ? 'SE' : (maxE <= 20 ? 'LME' : 'MME'),
+          name: cInfo['Contest Name'] || '', start: cInfo['Start Time'] || ''
+        };
         results.data.forEach(function(row){
           var name = (row['Player'] || '').toString().trim();
           if (!name) return; // this row belongs to the standings side only
@@ -9257,7 +9267,8 @@
         var matched = 0, unmatched = [];
         players.forEach(function(p){
           var entry = byPlayer[normalizeName(p.name)];
-          if (!entry) return;
+          // Nobody drafted him in THIS contest: 0%, not whatever the last imported contest said.
+          if (!entry){ if (p.salary > 0){ p.ownership = 0; p.mvpOwnership = 0; } return; }
           var roles = entry.roles;
           var roleKeys = Object.keys(roles);
 
@@ -9291,7 +9302,8 @@
         saveState();
         renderTable();
         var statusEl = document.getElementById(statusElId);
-        var msg = matched + ' of ' + Object.keys(byPlayer).length + ' players matched and filled in.';
+        var msg = (lastImportedContest ? lastImportedContest.name + ' (' + OWN_CONTEST_NAMES[lastImportedContest.type] + '): ' : '') +
+          matched + ' of ' + Object.keys(byPlayer).length + ' players matched and filled in. Undrafted players set to 0%.';
         if (unmatched.length) msg += ' Unmatched: ' + unmatched.join(', ') + '.';
         if (statusEl) statusEl.textContent = msg;
         setMsg(msg);
@@ -9695,12 +9707,15 @@
     this.value = ''; // allow re-selecting the same file later
   });
   document.getElementById('saveWeekResultsBtn').addEventListener('click', function(){
-    var tracked = players.filter(function(p){ return p.actualPts != null; });
+    var tracked = players.filter(function(p){ return p.actualPts != null || (p.ownership != null && p.salary > 0); });
     if (!tracked.length){
       alert('No players have Actual points entered yet - fill those in first, in the Player Pool table above.');
       return;
     }
-    var label = prompt('Label this week (e.g. "2026 Week 1 - SEA@NE Single Game"):', '');
+    var ct = slateMode === 'main' ? lastImportedContest : null;
+    var wkSel = document.getElementById('unabatedWeek'), wkTxt = 'Week ' + (wkSel && wkSel.value ? wkSel.value.replace(/\D+/g, '') : '?');
+    var suggested = ct ? (new Date().getFullYear() + ' ' + wkTxt + ' - ' + OWN_CONTEST_NAMES[ct.type]).replace(/\s+/g, ' ') : '';
+    var label = prompt('Label this week (e.g. "2026 Week 1 - SEA@NE Single Game"):', suggested);
     if (label === null) return; // cancelled
     if (!label.trim()) label = new Date().toLocaleDateString();
 
@@ -9709,6 +9724,8 @@
       savedAt: Date.now(),
       platform: platform,
       mode: slateMode,
+      contestType: ct ? ct.type : undefined,
+      contestName: ct ? ct.name : undefined,
       players: tracked.map(function(p){
         // Track EACH source's own error separately, not just the combined
         // number - this is the actual data you'd need to eventually answer
@@ -9727,25 +9744,29 @@
         var predRec = predictionProjection(normalizeName(p.name), p.position);
         var predictionVal = predRec ? Math.round(predRec.fp * 10) / 10 : null;
         var combinedVal = combined ? Math.round(combined.fp * 10) / 10 : null;
+        var mdl = modelProjection(p), modelVal = mdl ? Math.round(mdl.fp * 10) / 10 : null;
         return {
+          model: modelVal,
+          modelDelta: modelVal != null && p.actualPts != null ? Math.round((p.actualPts - modelVal)*10)/10 : null,
           name: p.name, position: p.position, team: p.team, salary: p.salary,
           fppg: p.fppg, mkt: mktVal, prediction: predictionVal, actualPts: p.actualPts,
           ownership: p.ownership != null ? p.ownership : null,
           mvpOwnership: p.mvpOwnership != null ? p.mvpOwnership : null,
-          mktDelta: mktVal != null ? Math.round((p.actualPts - mktVal)*10)/10 : null,
+          mktDelta: mktVal != null && p.actualPts != null ? Math.round((p.actualPts - mktVal)*10)/10 : null,
           kalshi: kalshiVal,
-          kalshiDelta: kalshiVal != null ? Math.round((p.actualPts - kalshiVal)*10)/10 : null,
+          kalshiDelta: kalshiVal != null && p.actualPts != null ? Math.round((p.actualPts - kalshiVal)*10)/10 : null,
           polymkt: polymktVal,
-          polymktDelta: polymktVal != null ? Math.round((p.actualPts - polymktVal)*10)/10 : null,
+          polymktDelta: polymktVal != null && p.actualPts != null ? Math.round((p.actualPts - polymktVal)*10)/10 : null,
           combined: combinedVal,
-          combinedDelta: combinedVal != null ? Math.round((p.actualPts - combinedVal)*10)/10 : null
+          combinedDelta: combinedVal != null && p.actualPts != null ? Math.round((p.actualPts - combinedVal)*10)/10 : null
         };
       })
     };
     resultsHistory.push(entry);
     saveState();
     renderResultsHistory();
-    setMsg('Saved "' + entry.weekLabel + '" to results history (' + entry.players.length + ' players).');
+    ownModelCache.key = null; renderOwnContestNote();
+    setMsg('Saved "' + entry.weekLabel + '" to results history (' + entry.players.length + ' players' + (ct ? ', ' + OWN_CONTEST_NAMES[ct.type] : '') + ').');
   });
   document.getElementById('loadUnabatedBtn').addEventListener('click', loadUnabated);
   document.getElementById('refreshLinesBtn').addEventListener('click', refreshLines);

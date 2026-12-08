@@ -762,6 +762,28 @@
         </select>
       </div>
 
+      <div id="sgBuildWrap" style="display:none;flex-direction:column;gap:6px;align-self:center;">
+        <div class="field-inline" style="gap:8px;align-items:flex-end;">
+          <div class="field">
+            <label title="The team you think wins. The MVP comes from this team, plus enough FLEX to reach the count on the right. In 115 single games (2025-26), top-5% lineups had their MVP on the winning team in 77 and leaned toward the winner in 76.">Your side</label>
+            <select id="sgSideSel" style="width:16ch;"><option value="">No side</option></select>
+          </div>
+          <div class="field">
+            <label title="Minimum players (MVP included) from your side.">On your side</label>
+            <select id="sgSideMinSel" style="width:10ch;"><option value="4">4 of 6</option><option value="5">5 of 6</option></select>
+          </div>
+          <div class="field">
+            <label title="Top-scorer odds: the MVP is chosen from the 3 players most likely to be the game's top scorer (the Sim tab's Top 1 % column; run the sim for this game first). Top lineups had the game's top scorer at MVP in 93 of 114 games.">MVP picked by</label>
+            <select id="sgMvpModeSel" style="width:18ch;"><option value="proj">Projection</option><option value="top1">Top-scorer odds (Sim)</option></select>
+          </div>
+          <div class="field">
+            <label title="Limits how many players under 5% projected ownership (Proj Own) a lineup can have. Winners weren't more contrarian than the field, so piling up low-owned players doesn't help.">Under 5% owned</label>
+            <select id="sgLowOwnSel" style="width:11ch;"><option value="-1">No limit</option><option value="0">None</option><option value="1">Max 1</option><option value="2">Max 2</option></select>
+          </div>
+        </div>
+        <div class="sub" style="font-size:11px;">Always on: at most 1 kicker, and spend within $300 of the cap.</div>
+      </div>
+
       <div class="bar-divider"></div>
 
       <div style="display:flex;align-items:center;gap:10px;align-self:center;margin-top:auto;margin-bottom:auto;">
@@ -979,6 +1001,8 @@
     });
   }
   var activeSLOT_DEFS = SLOT_DEFS;
+  var sgLastRuleNotes = [];   // notes from the last Single Game fill (shown after a bulk build)
+  var sgBuild = { side: '', sideMin: 4, mvpMode: 'proj', lowOwnMax: 1 };   // Single Game build rules
   var mvpPositionFilter = 'any'; // Single Game only: 'any' | 'qb' | 'rb' | 'qbrb'
   var restrictToTopPlayers = false; // when true, optimizer/bulk-generate never falls back beyond Top Players
 
@@ -5279,6 +5303,7 @@
         cap: salaryCap,
         stackSettings: stackSettings,
         mvpPositionFilter: mvpPositionFilter,
+        sgBuild: sgBuild,
         restrictToTopPlayers: restrictToTopPlayers,
         collapsedSectionsByPlatform: { fd: collapsedSectionsByPlatform.fd, dk: collapsedSectionsByPlatform.dk },
         projSource: projSource,
@@ -5397,6 +5422,7 @@
         // onslaughtOnlyChk removed from the UI per request - stackSettings.onslaughtOnly
         // stays in state (default false) so nothing downstream breaks if it's ever re-added.
       }
+      if (state.sgBuild) sgBuild = Object.assign(sgBuild, state.sgBuild);
       if (state.mvpPositionFilter){
         mvpPositionFilter = state.mvpPositionFilter;
         // Note: applyMvpPositionFilter() + syncing the <select> happens at
@@ -6881,6 +6907,42 @@
       slots.push(slot); cands[slot.key] = c;
     });
     if (!slots.length){ setMsg(unfilled.length ? 'Could not fill: ' + unfilled.join(', ') : ''); refreshLineupUI(); return; }
+
+    // ── Single Game build rules (Your side / MVP picked by / Under 5% owned / 1 kicker) ──
+    var locked = activeSLOT_DEFS.filter(function(s){ return lineup[s.key]; }).map(function(s){ return lineup[s.key]; });
+    var side = sgBuild.side && players.some(function(p){ return p.team === sgBuild.side && p.salary > 0; }) ? sgBuild.side : '';
+    var sideMin = side ? Math.min(SG_SLOT_DEFS.length, sgBuild.sideMin || 4) : 0;
+    var LOW_OWN = 5, lowMax = sgBuild.lowOwnMax, haveOwn = players.some(function(p){ return p.projOwn != null; });
+    var ruleNotes = sgLastRuleNotes = [];
+    var mvpSlot = slots.filter(function(sl){ return sl.mvp; })[0];
+    if (mvpSlot){
+      var mc = cands[mvpSlot.key];
+      if (side){
+        var onSide = mc.filter(function(p){ return p.team === side; });
+        if (onSide.length) mc = onSide; else ruleNotes.push('No eligible ' + side + ' MVP - side rule skipped for the MVP.');
+      }
+      if (sgBuild.mvpMode === 'top1'){
+        var top1 = {};
+        Object.keys(simResults || {}).forEach(function(g){ (simResults[g].players || []).forEach(function(o){ top1[o.id] = o.top1; }); });
+        var withOdds = mc.filter(function(p){ return top1[p.id] != null; });
+        if (withOdds.length){
+          withOdds.sort(function(a, b){ return top1[b.id] - top1[a.id]; });
+          mc = withOdds.slice(0, 3);
+          ruleNotes.push('MVP from top-scorer odds: ' + mc.map(function(p){ return p.name + ' ' + Math.round(top1[p.id] * 100) + '%'; }).join(', ') + '.');
+        } else ruleNotes.push('No sim results for this game - run the Sim tab first. MVP picked by projection.');
+      }
+      cands[mvpSlot.key] = mc;
+    }
+    if (lowMax >= 0 && !haveOwn) ruleNotes.push('No Proj Own yet - the under-5% limit is off.');
+    // Rule shortfall for a complete assignment: 0 means every rule is met.
+    function ruleMiss(asg){
+      var all = locked.concat(slots.map(function(sl){ return asg[sl.key]; }));
+      var miss = 0;
+      if (side) miss += Math.max(0, sideMin - all.filter(function(p){ return p.team === side; }).length);
+      miss += Math.max(0, all.filter(function(p){ return p.position === 'K'; }).length - 1);
+      if (lowMax >= 0 && haveOwn) miss += Math.max(0, all.filter(function(p){ return p.projOwn != null && p.projOwn < LOW_OWN; }).length - lowMax);
+      return miss;
+    }
     var sc = {};
     function pts(slot, p){ var k = slot.key + '|' + p.id; if (sc[k] === undefined) sc[k] = playerScore(p) * (slot.mvp ? 1.5 : 1); return sc[k]; }
     var minSal = {}; slots.forEach(function(slot){ minSal[slot.key] = Math.min.apply(null, cands[slot.key].map(function(p){ return slotSalary(slot, p); })); });
@@ -6888,7 +6950,7 @@
     function objective(asg){
       var t = total(asg), v = 0;
       slots.forEach(function(sl){ v += pts(sl, asg[sl.key]); });
-      return v - 10 * Math.max(0, floor - t);
+      return v - 10 * Math.max(0, floor - t) - 1000 * ruleMiss(asg);
     }
     function randomStart(){
       var order = slots.slice().sort(function(){ return Math.random() - 0.5; });
@@ -6937,9 +6999,12 @@
       refreshLineupUI();
       return;
     }
+    var stillMissed = ruleMiss(bestAsg);
     slots.forEach(function(sl){ lineup[sl.key] = bestAsg[sl.key]; });
     var parts = [];
     if (unfilled.length) parts.push('Could not fill: ' + unfilled.join(', '));
+    if (stillMissed) parts.push('Could not meet every build rule (side count, 1 kicker, under-5% limit) with the players available - loosen one and try again.');
+    if (ruleNotes.length) parts.push(ruleNotes.join(' '));
     if (salaryUsed() < floor) parts.push('Could not reach the ' + money(floor) + ' salary floor - no higher-priced eligible replacements available.');
     setMsg(parts.join(' '));
     refreshLineupUI();
@@ -7572,6 +7637,7 @@
     } else {
       msg = 'Generated ' + newLineups.length + ' lineup' + (newLineups.length>1?'s':'') + '.';
     }
+    if (slateMode === 'sg' && sgLastRuleNotes.length) msg += ' ' + sgLastRuleNotes.join(' ');
     setMsg(msg + bbNote);
     saveState();
     renderLuTabs();
@@ -9502,6 +9568,8 @@
     if (stackDivider) stackDivider.style.display = mode==='sg' ? 'none' : 'block';
     var mvpFilterWrap = document.getElementById('mvpFilterWrap');
     if (mvpFilterWrap) mvpFilterWrap.style.display = mode==='sg' ? 'flex' : 'none';
+    var sgBuildWrap = document.getElementById('sgBuildWrap');
+    if (sgBuildWrap) sgBuildWrap.style.display = mode==='sg' ? 'flex' : 'none';
     var mvpFilterDivider = document.getElementById('mvpFilterDivider');
     if (mvpFilterDivider) mvpFilterDivider.style.display = mode==='sg' ? 'block' : 'none';
     syncSlateControls();
@@ -9966,6 +10034,28 @@
   if (stackDividerInit) stackDividerInit.style.display = slateMode==='sg' ? 'none' : 'block';
   var mvpFilterWrapInit = document.getElementById('mvpFilterWrap');
   if (mvpFilterWrapInit) mvpFilterWrapInit.style.display = slateMode==='sg' ? 'flex' : 'none';
+  (function(){
+    var w = document.getElementById('sgBuildWrap'); if (w) w.style.display = slateMode==='sg' ? 'flex' : 'none';
+    var side = document.getElementById('sgSideSel');
+    function fillSides(){
+      var teams = {};
+      players.forEach(function(p){ if (p.team && p.salary > 0 && !isOut(p)) teams[p.team] = 1; });
+      var cur = sgBuild.side;
+      side.innerHTML = '<option value="">No side</option>' + Object.keys(teams).sort().map(function(t){ return '<option value="' + t + '">' + t + '</option>'; }).join('');
+      if (cur && !teams[cur]) side.insertAdjacentHTML('beforeend', '<option value="' + cur + '">' + cur + ' (not in pool)</option>');
+      side.value = cur;
+    }
+    window.__sgFillSides = fillSides;
+    fillSides();
+    side.addEventListener('mousedown', fillSides); side.addEventListener('focus', fillSides);
+    side.addEventListener('change', function(){ sgBuild.side = side.value; saveState(); });
+    var sm = document.getElementById('sgSideMinSel'); sm.value = String(sgBuild.sideMin);
+    sm.addEventListener('change', function(){ sgBuild.sideMin = parseInt(sm.value, 10); saveState(); });
+    var mm = document.getElementById('sgMvpModeSel'); mm.value = sgBuild.mvpMode;
+    mm.addEventListener('change', function(){ sgBuild.mvpMode = mm.value; saveState(); });
+    var lo = document.getElementById('sgLowOwnSel'); lo.value = String(sgBuild.lowOwnMax);
+    lo.addEventListener('change', function(){ sgBuild.lowOwnMax = parseInt(lo.value, 10); saveState(); });
+  })();
   var mvpFilterDividerInit = document.getElementById('mvpFilterDivider');
   if (mvpFilterDividerInit) mvpFilterDividerInit.style.display = slateMode==='sg' ? 'block' : 'none';
   applyMvpPositionFilter();

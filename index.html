@@ -6987,12 +6987,37 @@
       }
       return cur;
     }
-    var bestAsg = null, bestV = -Infinity;
-    for (var trial = 0; trial < 40; trial++){
-      var a = randomStart();
-      if (!a) continue;
-      var v = climb(a);
-      if (v > bestV){ bestV = v; bestAsg = a; }
+    function solve(){
+      var bA = null, bV = -Infinity;
+      for (var trial = 0; trial < 40; trial++){
+        var a = randomStart();
+        if (!a) continue;
+        var v = climb(a);
+        if (v > bV){ bV = v; bA = a; }
+      }
+      return bA;
+    }
+    var bestAsg = solve();
+    // Your side wins over Top Players: if your starred players can't reach the side count, bring in
+    // that team's other players (unless "Only use Top Players" is on) and solve again.
+    var sideCount = function(asg){ return locked.concat(slots.map(function(sl){ return asg[sl.key]; })).filter(function(p){ return p.team === side; }).length; };
+    if (bestAsg && side && sideCount(bestAsg) < sideMin && fullPool !== pool){
+      var added = {};
+      slots.forEach(function(sl){
+        var have = {}; cands[sl.key].forEach(function(p){ have[p.id] = 1; });
+        fullPool.forEach(function(p){
+          if (p.team === side && !have[p.id] && sl.eligible.indexOf(p.position) !== -1 && !used[p.id] && slotSalary(sl, p) > 0 &&
+              (!sl.mvp || sgBuild.mvpMode !== 'top1' || cands[sl.key].length > 3)){ cands[sl.key].push(p); added[p.id] = p; }
+        });
+        minSal[sl.key] = Math.min.apply(null, cands[sl.key].map(function(p){ return slotSalary(sl, p); }));
+      });
+      sc = {};
+      var retry = solve();
+      if (retry && objective(retry) > objective(bestAsg)){
+        var outside = slots.map(function(sl){ return retry[sl.key]; }).filter(function(p){ return added[p.id]; });
+        bestAsg = retry;
+        if (outside.length) ruleNotes.push('Added ' + outside.map(function(p){ return p.name; }).join(', ') + ' from outside your Top Players to reach ' + sideMin + ' ' + side + ' players.');
+      }
     }
     if (!bestAsg){
       setMsg('Even the cheapest eligible players exceed the salary cap - check your player pool.');
@@ -7003,7 +7028,13 @@
     slots.forEach(function(sl){ lineup[sl.key] = bestAsg[sl.key]; });
     var parts = [];
     if (unfilled.length) parts.push('Could not fill: ' + unfilled.join(', '));
-    if (stillMissed) parts.push('Could not meet every build rule (side count, 1 kicker, under-5% limit) with the players available - loosen one and try again.');
+    if (stillMissed){
+      var why = [];
+      if (side && sideCount(bestAsg) < sideMin) why.push('only ' + sideCount(bestAsg) + ' of ' + sideMin + ' ' + side + ' players fit' + (fullPool === pool ? ' (Only use Top Players is on - star more ' + side + ' players)' : ''));
+      if (locked.concat(slots.map(function(sl){ return bestAsg[sl.key]; })).filter(function(p){ return p.position === 'K'; }).length > 1) why.push('2 kickers');
+      if (lowMax >= 0 && haveOwn) { var lc = locked.concat(slots.map(function(sl){ return bestAsg[sl.key]; })).filter(function(p){ return p.projOwn != null && p.projOwn < LOW_OWN; }).length; if (lc > lowMax) why.push(lc + ' players under 5% owned'); }
+      ruleNotes.push('Build rules not met: ' + why.join('; ') + '.');
+    }
     if (ruleNotes.length) parts.push(ruleNotes.join(' '));
     if (salaryUsed() < floor) parts.push('Could not reach the ' + money(floor) + ' salary floor - no higher-priced eligible replacements available.');
     setMsg(parts.join(' '));

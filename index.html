@@ -6935,12 +6935,15 @@
     }
     if (lowMax >= 0 && !haveOwn) ruleNotes.push('No Proj Own yet - the under-5% limit is off.');
     // Rule shortfall for a complete assignment: 0 means every rule is met.
+    // Weighted so the rules have a fixed order: your side and 1 kicker first, then the under-5% limit
+    // (worth less than one side player, so the optimizer never gives up a side player to dodge a low-owned one),
+    // and all of them ahead of the salary floor.
     function ruleMiss(asg){
       var all = locked.concat(slots.map(function(sl){ return asg[sl.key]; }));
       var miss = 0;
       if (side) miss += Math.max(0, sideMin - all.filter(function(p){ return p.team === side; }).length);
       miss += Math.max(0, all.filter(function(p){ return p.position === 'K'; }).length - 1);
-      if (lowMax >= 0 && haveOwn) miss += Math.max(0, all.filter(function(p){ return p.projOwn != null && p.projOwn < LOW_OWN; }).length - lowMax);
+      if (lowMax >= 0 && haveOwn) miss += 0.01 * Math.max(0, all.filter(function(p){ return p.projOwn != null && p.projOwn < LOW_OWN; }).length - lowMax);
       return miss;
     }
     var sc = {};
@@ -6950,7 +6953,8 @@
     function objective(asg){
       var t = total(asg), v = 0;
       slots.forEach(function(sl){ v += pts(sl, asg[sl.key]); });
-      return v - 10 * Math.max(0, floor - t) - 1000 * ruleMiss(asg);
+      // Build rules outrank the salary floor: being $500 under the floor (-5,000) must never beat a missed rule.
+      return v - 10 * Math.max(0, floor - t) - 1e6 * ruleMiss(asg);
     }
     function randomStart(){
       var order = slots.slice().sort(function(){ return Math.random() - 0.5; });

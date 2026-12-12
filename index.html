@@ -4907,6 +4907,8 @@
   // Field stack %: share of lineups expected to stack the game = projected ownership of the game's QBs
   // (about 94% of field lineups stack their QB with a teammate).
   var STACK_SD = 13, stackShootCache = { key: null, p: {} };
+  var stackQueue = [];            // [{ids:[qb, rec, rec, bb], n: lineups}] - combos waiting for the lineup generator
+  var stackOpen = {};             // game key -> combos row expanded
   function stackProj(p){
     var c = combinedMarketProjection(p); if (c && c.fp > 0) return c.fp;
     var m = modelProjection(p); if (m && m.fp > 0) return m.fp;
@@ -4928,6 +4930,76 @@
     stackShootCache = { key: key, p: out };
     return out;
   }
+  // Put a list of players into a fresh lineup using the normal slot rules; null if they don't all fit.
+  function stackTemplate(list){
+    var lu = emptyLineup();
+    for (var i = 0; i < list.length; i++){
+      var p = list[i];
+      var slot = activeSLOT_DEFS.find(function(sd){ return !lu[sd.key] && sd.eligible.length === 1 && sd.eligible[0] === p.position; }) ||
+                 activeSLOT_DEFS.find(function(sd){ return !lu[sd.key] && sd.eligible.indexOf(p.position) !== -1; });
+      if (!slot) return null;
+      lu[slot.key] = p;
+    }
+    return lu;
+  }
+  function stackStarterQB(team){
+    return players.filter(function(p){ return p.team === team && p.position === 'QB' && p.salary > 0 && !isOut(p); })
+                  .sort(function(a, b){ return b.salary - a.salary; })[0] || null;
+  }
+  // Every QB + 2 of his WR/TE + 1 WR/TE bring-back for one game (both teams' QBs), best projection first.
+  function stackCombos(g, limit){
+    var out = [];
+    [[g.away, g.home], [g.home, g.away]].forEach(function(tt){
+      var qb = stackStarterQB(tt[0]); if (!qb) return;
+      var catchers = function(team){
+        return players.filter(function(p){ return p.team === team && (p.position === 'WR' || p.position === 'TE') && p.salary > 0 && !isOut(p); })
+                      .sort(function(a, b){ return stackProj(b) - stackProj(a); }).slice(0, 8);
+      };
+      var mates = catchers(tt[0]), opp = catchers(tt[1]).slice(0, 6);
+      for (var i = 0; i < mates.length; i++) for (var j = i + 1; j < mates.length; j++) for (var k = 0; k < opp.length; k++){
+        var list = [qb, mates[i], mates[j], opp[k]];
+        if (!stackTemplate(list)) continue;                               // e.g. two TEs: only one TE slot
+        var sal = list.reduce(function(a, p){ return a + p.salary; }, 0);
+        if (sal > salaryCap - 1000 * (activeSLOT_DEFS.length - 4)) continue;  // leaves no room for the rest
+        var pts = list.reduce(function(a, p){ return a + stackProj(p); }, 0);
+        var own = list.every(function(p){ return p.projOwn != null; }) ? list.reduce(function(a, p){ return a + p.projOwn; }, 0) / list.length : null;
+        out.push({ list: list, pts: pts, sal: sal, own: own, team: tt[0] });
+      }
+    });
+    out.sort(function(a, b){ return b.pts - a.pts; });
+    // Variety: keep at most 2 bring-backs per QB+2, so the list shows different stacks, not one stack x 6 bring-backs
+    var seen = {};
+    out = out.filter(function(c){ var k = c.list.slice(0, 3).map(function(p){ return p.id; }).join(','); seen[k] = (seen[k] || 0) + 1; return seen[k] <= 2; });
+    return limit ? out.slice(0, limit) : out;
+  }
+  function stackQueueResolved(){
+    var byId = {}; players.forEach(function(p){ byId[p.id] = p; });
+    return stackQueue.map(function(q){ return { q: q, list: q.ids.map(function(id){ return byId[id]; }) }; })
+                     .filter(function(x){ return x.list.every(Boolean); });
+  }
+  function stackShortName(p){ return p.name.replace(/^(\S)\S*\s/, '$1. '); }
+  function stackAddToQueue(list){
+    var ids = list.map(function(p){ return p.id; }), key = ids.slice().sort().join(',');
+    var have = stackQueue.find(function(q){ return q.ids.slice().sort().join(',') === key; });
+    if (have) have.n++; else stackQueue.push({ ids: ids, n: 1 });
+    saveState(); renderGameStacks();
+  }
+  function stackPlace(list){
+    var lu = stackTemplate(list);
+    if (!lu){ setMsg('That combo doesn\'t fit the roster slots.'); return; }
+    activeSLOT_DEFS.forEach(function(sd){ lineup[sd.key] = lu[sd.key]; });
+    lineups[activeIdx] = lineup;
+    saveState(); refreshLineupUI(); renderTable();
+    setMsg('Placed ' + list.map(stackShortName).join(', ') + ' in Lineup ' + (activeIdx + 1) + '. Use Optimize remaining to fill the rest.');
+  }
+  function stackGenerateFromQueue(){
+    var rq = stackQueueResolved();
+    if (!rq.length){ setMsg('Your stack queue is empty.'); return; }
+    var templates = [];
+    rq.forEach(function(x){ var t = stackTemplate(x.list); for (var i = 0; i < x.q.n; i++) templates.push(t); });
+    bulkGenerateLineups(templates.length, templates);
+  }
+
   function renderGameStacks(){
     var sec = document.getElementById('gameStackSection'), view = document.getElementById('gameStackView');
     if (!sec || !view) return;
@@ -4960,7 +5032,18 @@
       var st = players.length ? teamStack(favSide, favSide === g.away ? g.home : g.away) : null;
       return { k: k, g: g, s: s, sh: sh, field: fieldPct, share: sh / shootTot * 100, mv: mv, favSide: favSide, st: st };
     }).sort(function(a, b){ return b.sh - a.sh; });
-    var html = '<table style="width:100%;font-size:12px;"><thead><tr>' +
+    var rq = stackQueueResolved(), qTotal = rq.reduce(function(a, x){ return a + x.q.n; }, 0);
+    var html = '<div style="margin-bottom:10px;padding:8px 10px;border:1px solid var(--border,#2a2f3a);border-radius:8px;">' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;"><b style="font-size:12px;">Stack queue</b>' +
+      '<span class="sub" style="font-size:11px;">' + (rq.length ? rq.length + ' combo' + (rq.length > 1 ? 's' : '') + ', ' + qTotal + ' lineup' + (qTotal > 1 ? 's' : '') : 'Empty - open a game\'s combos and click + Queue') + '</span>' +
+      (rq.length ? '<button class="primary" id="stackGenBtn" style="font-size:12px;">Generate ' + qTotal + ' lineup' + (qTotal > 1 ? 's' : '') + ' from queue</button><button id="stackClearBtn" style="font-size:12px;">Clear queue</button>' : '') + '</div>' +
+      (rq.length ? '<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">' + rq.map(function(x, i){
+        var sal = x.list.reduce(function(a, p){ return a + p.salary; }, 0), pts = x.list.reduce(function(a, p){ return a + stackProj(p); }, 0);
+        return '<div style="display:flex;align-items:center;gap:8px;font-size:12px;"><input type="number" min="1" max="150" value="' + x.q.n + '" data-sq-n="' + i + '" style="width:52px;" title="Lineups built around this combo">' +
+          '<span>' + stackShortName(x.list[0]) + ' + ' + stackShortName(x.list[1]) + ', ' + stackShortName(x.list[2]) + ' &middot; BB ' + stackShortName(x.list[3]) + '</span>' +
+          '<span class="mono sub">' + pts.toFixed(1) + ' pts &middot; $' + sal.toLocaleString() + '</span><button data-sq-del="' + i + '" style="font-size:11px;padding:1px 6px;">&times;</button></div>';
+      }).join('') + '</div>' : '') + '</div>';
+    html += '<table style="width:100%;font-size:12px;"><thead><tr>' +
       '<th style="text-align:left;">Game</th><th title="Betting total. The arrow is the move since the first line loaded.">Total</th><th>Implied</th>' +
       '<th title="Chance this game is one of the slate\'s 2 highest-scoring games, simulated from the betting totals. The betting total was the only pre-game input that predicted shootouts in 2024-26.">Shootout %</th>' +
       '<th title="Share of field lineups expected to stack this game: projected ownership of its QBs. In your contest files the field\'s stack share tracked shootout odds closely, and low-owned stacks with good odds did NOT win more often than their share.">Field stack %</th>' +
@@ -4968,18 +5051,39 @@
       '<th style="text-align:left;" title="QB + his top 2 pass catchers by projection, plus the opponent\'s top pass catcher as a bring-back (QB+2 + bring-back won most often).">Top stack (higher-implied team)</th><th>Proj</th><th>Salary</th></tr></thead><tbody>' +
       rows.map(function(r){
         var mv = r.mv == null || Math.abs(r.mv) < 0.25 ? '' : ' <span style="color:' + (r.mv > 0 ? 'var(--good,#2a9d55)' : 'var(--bad,#c0392b)') + ';" title="Moved ' + (r.mv > 0 ? 'up ' : 'down ') + Math.abs(r.mv) + ' since the first line loaded (' + r.g.openTotal + ')">' + (r.mv > 0 ? '&#9650;' : '&#9660;') + Math.abs(r.mv) + '</span>';
-        return '<tr><td style="text-align:left;font-weight:600;">' + r.g.away + ' @ ' + r.g.home + '</td>' +
+        var open = !!stackOpen[r.k];
+        var combos = open && players.length ? stackCombos(r.g, 10) : [];
+        var sub = !open ? '' : '<tr><td colspan="9" style="padding:4px 0 10px 18px;">' + (combos.length ?
+          '<table style="width:100%;font-size:12px;"><thead><tr><th style="text-align:left;">QB + 2</th><th style="text-align:left;">Bring-back</th><th>Proj</th><th>Salary</th><th title="Pts per $1K">Value</th><th title="Average Proj Own of the 4 players">Avg own</th><th></th></tr></thead><tbody>' +
+          combos.map(function(c, ci){
+            return '<tr><td style="text-align:left;">' + stackShortName(c.list[0]) + ' + ' + stackShortName(c.list[1]) + ', ' + stackShortName(c.list[2]) + '</td>' +
+              '<td style="text-align:left;">' + stackShortName(c.list[3]) + ' (' + c.list[3].team + ')</td>' +
+              '<td class="mono" style="font-weight:600;">' + c.pts.toFixed(1) + '</td><td class="mono">$' + c.sal.toLocaleString() + '</td>' +
+              '<td class="mono">' + (c.pts / c.sal * 1000).toFixed(2) + '</td><td class="mono">' + (c.own == null ? '—' : c.own.toFixed(1) + '%') + '</td>' +
+              '<td style="white-space:nowrap;"><button data-sc-place="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Put these 4 in the lineup you\'re editing">Place</button> ' +
+              '<button data-sc-queue="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Add to the stack queue (click again for one more lineup)">+ Queue</button></td></tr>';
+          }).join('') + '</tbody></table>' : '<span class="sub">Load the player pool to see combos.</span>') + '</td></tr>';
+        return '<tr><td style="text-align:left;font-weight:600;white-space:nowrap;"><button data-sc-open="' + r.k + '" style="font-size:11px;padding:0 5px;margin-right:6px;" title="Show this game\'s highest-projected QB+2 + bring-back combos">' + (open ? '&#9662;' : '&#9656;') + ' Combos</button>' + r.g.away + ' @ ' + r.g.home + '</td>' +
           '<td class="mono">' + r.g.total + mv + '</td>' +
           '<td class="mono">' + r.g.away + ' ' + r.s.away.implied.toFixed(1) + ' / ' + r.g.home + ' ' + r.s.home.implied.toFixed(1) + '</td>' +
           '<td class="mono" style="font-weight:600;">' + Math.round(r.sh * 100) + '%</td>' +
           '<td class="mono">' + (r.field == null ? '<span title="Needs Proj Own (load the player pool and props).">—</span>' : r.field.toFixed(0) + '%') + '</td>' +
           '<td class="mono">' + r.share.toFixed(0) + '%</td>' +
           '<td style="text-align:left;">' + (r.st ? r.st.text : '—') + '</td>' +
-          '<td class="mono">' + (r.st ? r.st.pts.toFixed(1) : '') + '</td><td class="mono">' + (r.st ? '$' + r.st.sal.toLocaleString() : '') + '</td></tr>';
+          '<td class="mono">' + (r.st ? r.st.pts.toFixed(1) : '') + '</td><td class="mono">' + (r.st ? '$' + r.st.sal.toLocaleString() : '') + '</td></tr>' + sub;
       }).join('') + '</tbody></table>' +
       '<div class="sub" style="margin-top:6px;font-size:11px;">Build: QB+2 with 1 bring-back, all from one game; leave secondary mini-stacks off and keep the RB out of the stack. ' +
       'Low field stack % on its own is not a reason to play a game - in 917 game-contest pairs, those stacks won less often than their share.</div>';
     view.innerHTML = html;
+    var comboCache = {};
+    function comboAt(ref){ var k = ref.split('|'); if (!comboCache[k[0]]) comboCache[k[0]] = stackCombos(list.find(function(g){ return g.away + '@' + g.home === k[0]; }), 10); return comboCache[k[0]][+k[1]]; }
+    view.querySelectorAll('[data-sc-open]').forEach(function(b){ b.addEventListener('click', function(){ var k = b.getAttribute('data-sc-open'); stackOpen[k] = !stackOpen[k]; renderGameStacks(); }); });
+    view.querySelectorAll('[data-sc-place]').forEach(function(b){ b.addEventListener('click', function(){ var c = comboAt(b.getAttribute('data-sc-place')); if (c) stackPlace(c.list); }); });
+    view.querySelectorAll('[data-sc-queue]').forEach(function(b){ b.addEventListener('click', function(){ var c = comboAt(b.getAttribute('data-sc-queue')); if (c) stackAddToQueue(c.list); }); });
+    view.querySelectorAll('[data-sq-n]').forEach(function(inp){ inp.addEventListener('change', function(){ var q = stackQueueResolved()[+inp.getAttribute('data-sq-n')]; if (q){ q.q.n = Math.max(1, Math.min(150, parseInt(inp.value, 10) || 1)); saveState(); renderGameStacks(); } }); });
+    view.querySelectorAll('[data-sq-del]').forEach(function(b){ b.addEventListener('click', function(){ var q = stackQueueResolved()[+b.getAttribute('data-sq-del')]; if (q){ stackQueue.splice(stackQueue.indexOf(q.q), 1); saveState(); renderGameStacks(); } }); });
+    var gb = document.getElementById('stackGenBtn'); if (gb) gb.addEventListener('click', stackGenerateFromQueue);
+    var cb = document.getElementById('stackClearBtn'); if (cb) cb.addEventListener('click', function(){ stackQueue = []; saveState(); renderGameStacks(); });
   }
 
   function renderGames(){
@@ -5398,6 +5502,7 @@
         stackSettings: stackSettings,
         mvpPositionFilter: mvpPositionFilter,
         sgBuild: sgBuild,
+        stackQueue: stackQueue,
         restrictToTopPlayers: restrictToTopPlayers,
         collapsedSectionsByPlatform: { fd: collapsedSectionsByPlatform.fd, dk: collapsedSectionsByPlatform.dk },
         projSource: projSource,
@@ -5517,6 +5622,7 @@
         // stays in state (default false) so nothing downstream breaks if it's ever re-added.
       }
       if (state.sgBuild) sgBuild = Object.assign(sgBuild, state.sgBuild);
+      if (Array.isArray(state.stackQueue)) stackQueue = state.stackQueue;
       if (state.mvpPositionFilter){
         mvpPositionFilter = state.mvpPositionFilter;
         // Note: applyMvpPositionFilter() + syncing the <select> happens at
@@ -7631,8 +7737,9 @@
   // your locked players stay identical in all of them, as expected.
   // Respects MAX_LINEUPS (300) and replaces lineup tabs 1 through N, so it
   // confirms first since that's destructive to anything else in those tabs.
-  function bulkGenerateLineups(n){
+  function bulkGenerateLineups(n, templates){
     n = Math.max(1, Math.min(MAX_LINEUPS, Math.round(n) || 1));
+    if (templates) templates = templates.slice(0, n);
 
     if (!players.length){
       setMsg('Upload a player pool first.');
@@ -7640,7 +7747,8 @@
     }
 
     var lockedCount = activeSLOT_DEFS.filter(function(s){ return lineup[s.key]; }).length;
-    var lockedNote = lockedCount
+    var lockedNote = templates ? ' Each one is built around a combo from your stack queue (anything placed in the current lineup is ignored).'
+      : lockedCount
       ? ' Your ' + lockedCount + ' currently-placed player' + (lockedCount>1?'s':'') + ' will be kept in every lineup, and the rest built around ' + (lockedCount>1?'them':'it') + '.'
       : '';
     var proceed = confirm(
@@ -7674,6 +7782,7 @@
     var stoppedReason = '';
     for (var i = 0; i < n; i++){
       var attempt = 0, sig, overCap, incomplete, noBB;
+      if (templates) template = templates[i];
       do {
         // Jitter scores a little each attempt, and more on every retry. Without
         // it the optimizer is deterministic, so a small pool (Single Game

@@ -4943,6 +4943,55 @@
     }
     return lu;
   }
+  // Best projected way to fill the rest of a lineup around a combo, using the same players the optimizer
+  // would use (Top Players only when "Only use Top Players" is on). Returns null if no legal fill fits the cap.
+  function stackBestFill(lu, ctx){
+    var empty = activeSLOT_DEFS.filter(function(sd){ return !lu[sd.key]; });
+    var used = {}; activeSLOT_DEFS.forEach(function(sd){ if (lu[sd.key]) used[lu[sd.key].id] = 1; });
+    var spent = activeSLOT_DEFS.reduce(function(a, sd){ return a + (lu[sd.key] ? lu[sd.key].salary : 0); }, 0);
+    var budget = salaryCap - spent;
+    var lists = empty.map(function(sd){ return (ctx.byPos(sd.eligible)).filter(function(p){ return !used[p.id]; }); });
+    if (lists.some(function(l){ return !l.length; })) return null;
+    // most restrictive slot first
+    var order = empty.map(function(_, i){ return i; }).sort(function(a, b){ return lists[a].length - lists[b].length; });
+    var maxP = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, ctx.proj(p)); }, 0); });
+    var minS = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.min(m, p.salary); }, Infinity); });
+    var sufP = [], sufS = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; }
+    var best = -1, bestSal = 0, taken = {}, nodes = 0;
+    (function dfs(k, pts, sal){
+      if (++nodes > 60000) return;
+      if (k === order.length){ if (pts > best){ best = pts; bestSal = sal; } return; }
+      if (pts + sufP[k] <= best) return;
+      var l = lists[order[k]];
+      for (var i = 0; i < l.length; i++){
+        var p = l[i]; if (taken[p.id]) continue;
+        if (sal + p.salary + sufS[k + 1] > budget) continue;
+        taken[p.id] = 1; dfs(k + 1, pts + ctx.proj(p), sal + p.salary); taken[p.id] = 0;
+      }
+    })(0, 0, 0);
+    return best < 0 ? null : { pts: best, left: budget - bestSal };
+  }
+  function stackFillContext(){
+    var tp = Object.values(topPlayers || {});
+    var base = (restrictToTopPlayers && tp.length ? tp : players).filter(function(p){ return p.salary > 0 && !isOut(p); });
+    var cache = {}, pc = {};
+    var proj = function(p){ if (pc[p.id] == null) pc[p.id] = stackProj(p); return pc[p.id]; };
+    return {
+      proj: proj,
+      byPos: function(elig){
+        var k = elig.join('/');
+        if (!cache[k]){
+          var all = base.filter(function(p){ return elig.indexOf(p.position) !== -1; });
+          var top = all.slice().sort(function(a, b){ return proj(b) - proj(a); }).slice(0, 10);
+          var cheap = all.slice().sort(function(a, b){ return a.salary - b.salary; }).slice(0, 4);
+          var seen = {}; cache[k] = top.concat(cheap).filter(function(p){ if (seen[p.id]) return false; seen[p.id] = 1; return true; })
+                                      .sort(function(a, b){ return proj(b) - proj(a); });
+        }
+        return cache[k];
+      }
+    };
+  }
+
   function stackStarterQB(team){
     return players.filter(function(p){ return p.team === team && p.position === 'QB' && p.salary > 0 && !isOut(p); })
                   .sort(function(a, b){ return b.salary - a.salary; })[0] || null;
@@ -4960,17 +5009,21 @@
         return wrte.concat(rbs);
       };
       var mates = catchers(tt[0], 8), opp = catchers(tt[1], 6);
+      var ctx = stackFillContext();
       for (var i = 0; i < mates.length; i++) for (var j = i + 1; j < mates.length; j++) for (var k = 0; k < opp.length; k++){
         var list = [qb, mates[i], mates[j], opp[k]];
-        if (!stackTemplate(list)) continue;                               // e.g. two TEs: only one TE slot
+        var tmpl = stackTemplate(list);
+        if (!tmpl) continue;                                              // e.g. two TEs: only one TE slot
         var sal = list.reduce(function(a, p){ return a + p.salary; }, 0);
-        if (sal > salaryCap - 1000 * (activeSLOT_DEFS.length - 4)) continue;  // leaves no room for the rest
+        var fill = stackBestFill(tmpl, ctx);
+        if (!fill) continue;                                              // no legal lineup can be built around it
         var pts = list.reduce(function(a, p){ return a + stackProj(p); }, 0);
         var own = list.every(function(p){ return p.projOwn != null; }) ? list.reduce(function(a, p){ return a + p.projOwn; }, 0) / list.length : null;
-        out.push({ list: list, pts: pts, sal: sal, own: own, team: tt[0] });
+        out.push({ list: list, pts: pts, sal: sal, own: own, team: tt[0], full: pts + fill.pts, left: fill.left });
       }
     });
-    out.sort(function(a, b){ return b.pts - a.pts; });
+    // Rank by the best full lineup the combo allows - an expensive stack that forces punts elsewhere drops down.
+    out.sort(function(a, b){ return b.full - a.full; });
     // Variety: keep at most 2 bring-backs per QB+2, so the list shows different stacks, not one stack x 6 bring-backs
     var seen = {};
     out = out.filter(function(c){ var k = c.list.slice(0, 3).map(function(p){ return p.id; }).join(','); seen[k] = (seen[k] || 0) + 1; return seen[k] <= 2; });
@@ -5061,13 +5114,13 @@
         var open = !!stackOpen[r.k];
         var combos = open && players.length ? stackCombos(r.g, 10) : [];
         var sub = !open ? '' : '<tr><td colspan="9" style="padding:4px 0 10px 18px;">' + (combos.length ?
-          '<table style="width:100%;font-size:12px;"><thead><tr><th style="text-align:left;">QB + 2</th><th style="text-align:left;">Bring-back</th><th>Proj</th><th>Salary</th><th title="Pts per $1K">Value</th><th title="Average Proj Own of the 4 players">Avg own</th><th></th></tr></thead><tbody>' +
+          '<table style="width:100%;font-size:12px;"><thead><tr><th style="text-align:left;">QB + 2</th><th style="text-align:left;">Bring-back</th><th title="The 4 players\' projection">Stack proj</th><th>Salary</th><th title="Projection of the best full lineup that can be built around this combo with your pool (Top Players only if that restriction is on). Combos are ranked by this; combos that can\'t make a legal lineup are hidden.">Best lineup</th><th title="Salary left over in that best lineup">Left</th><th title="Average Proj Own of the 4 players">Avg own</th><th></th></tr></thead><tbody>' +
           combos.map(function(c, ci){
             var nm = function(p){ return stackShortName(p) + (p.position === 'RB' ? ' <span class="sub" style="font-size:10px;">RB</span>' : ''); };
             return '<tr><td style="text-align:left;">' + nm(c.list[0]) + ' + ' + nm(c.list[1]) + ', ' + nm(c.list[2]) + '</td>' +
               '<td style="text-align:left;">' + nm(c.list[3]) + ' (' + c.list[3].team + ')</td>' +
-              '<td class="mono" style="font-weight:600;">' + c.pts.toFixed(1) + '</td><td class="mono">$' + c.sal.toLocaleString() + '</td>' +
-              '<td class="mono">' + (c.pts / c.sal * 1000).toFixed(2) + '</td><td class="mono">' + (c.own == null ? '—' : c.own.toFixed(1) + '%') + '</td>' +
+              '<td class="mono">' + c.pts.toFixed(1) + '</td><td class="mono">$' + c.sal.toLocaleString() + '</td>' +
+              '<td class="mono" style="font-weight:600;">' + c.full.toFixed(1) + '</td><td class="mono">$' + c.left.toLocaleString() + '</td><td class="mono">' + (c.own == null ? '—' : c.own.toFixed(1) + '%') + '</td>' +
               '<td style="white-space:nowrap;"><button data-sc-place="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Put these 4 in the lineup you\'re editing">Place</button> ' +
               '<button data-sc-queue="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Add to the stack queue (click again for one more lineup)">+ Queue</button></td></tr>';
           }).join('') + '</tbody></table>' : '<span class="sub">Load the player pool to see combos.</span>') + '</td></tr>';

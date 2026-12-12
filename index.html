@@ -4992,8 +4992,13 @@
     };
   }
 
+  // Players a stack may be built from: only Top Players when "Only use Top Players" is on (same as the optimizer).
+  function stackPoolPlayers(){
+    var tp = Object.values(topPlayers || {});
+    return restrictToTopPlayers && tp.length ? tp : players;
+  }
   function stackStarterQB(team){
-    return players.filter(function(p){ return p.team === team && p.position === 'QB' && p.salary > 0 && !isOut(p); })
+    return stackPoolPlayers().filter(function(p){ return p.team === team && p.position === 'QB' && p.salary > 0 && !isOut(p); })
                   .sort(function(a, b){ return b.salary - a.salary; })[0] || null;
   }
   // Every QB + 2 teammates + 1 bring-back for one game (both teams' QBs), best projection first.
@@ -5003,7 +5008,7 @@
     [[g.away, g.home], [g.home, g.away]].forEach(function(tt){
       var qb = stackStarterQB(tt[0]); if (!qb) return;
       var catchers = function(team, n){
-        var live = players.filter(function(p){ return p.team === team && p.salary > 0 && !isOut(p); });
+        var live = stackPoolPlayers().filter(function(p){ return p.team === team && p.salary > 0 && !isOut(p); });
         var wrte = live.filter(function(p){ return p.position === 'WR' || p.position === 'TE'; }).sort(function(a, b){ return stackProj(b) - stackProj(a); }).slice(0, n);
         var rbs = stackRbMin > 0 ? live.filter(function(p){ return p.position === 'RB' && stackProj(p) >= stackRbMin; }).sort(function(a, b){ return stackProj(b) - stackProj(a); }).slice(0, 2) : [];
         return wrte.concat(rbs);
@@ -5071,7 +5076,7 @@
     var ownTot = Object.keys(qbOwn).reduce(function(a, t){ return a + qbOwn[t]; }, 0) || 1;
     var shootTot = list.reduce(function(a, g){ return a + shoot[g.away + '@' + g.home]; }, 0) || 1;
     function teamStack(team, opp){
-      var pool = players.filter(function(p){ return p.salary > 0 && !isOut(p); });
+      var pool = stackPoolPlayers().filter(function(p){ return p.salary > 0 && !isOut(p); });
       var qb = pool.filter(function(p){ return p.team === team && p.position === 'QB'; }).sort(function(a, b){ return b.salary - a.salary; })[0];
       if (!qb) return null;
       var rec = pool.filter(function(p){ return p.team === team && (p.position === 'WR' || p.position === 'TE'); }).sort(function(a, b){ return stackProj(b) - stackProj(a); }).slice(0, 2);
@@ -5123,7 +5128,7 @@
               '<td class="mono" style="font-weight:600;">' + c.full.toFixed(1) + '</td><td class="mono">$' + c.left.toLocaleString() + '</td><td class="mono">' + (c.own == null ? '—' : c.own.toFixed(1) + '%') + '</td>' +
               '<td style="white-space:nowrap;"><button data-sc-place="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Put these 4 in the lineup you\'re editing">Place</button> ' +
               '<button data-sc-queue="' + r.k + '|' + ci + '" style="font-size:11px;padding:1px 6px;" title="Add to the stack queue (click again for one more lineup)">+ Queue</button></td></tr>';
-          }).join('') + '</tbody></table>' : '<span class="sub">Load the player pool to see combos.</span>') + '</td></tr>';
+          }).join('') + '</tbody></table>' : '<span class="sub">' + (restrictToTopPlayers && Object.keys(topPlayers || {}).length ? 'No combos from your Top Players for this game - star its QB and at least 2 teammates plus a bring-back, or turn off Only use Top Players.' : 'Load the player pool to see combos.') + '</span>') + '</td></tr>';
         return '<tr><td style="text-align:left;font-weight:600;white-space:nowrap;"><button data-sc-open="' + r.k + '" style="font-size:11px;padding:0 5px;margin-right:6px;" title="Show this game\'s highest-projected QB+2 + bring-back combos">' + (open ? '&#9662;' : '&#9656;') + ' Combos</button>' + r.g.away + ' @ ' + r.g.home + '</td>' +
           '<td class="mono">' + r.g.total + mv + '</td>' +
           '<td class="mono">' + r.g.away + ' ' + r.s.away.implied.toFixed(1) + ' / ' + r.g.home + ' ' + r.s.home.implied.toFixed(1) + '</td>' +
@@ -9994,6 +9999,7 @@
   document.getElementById('restrictToTopPlayersChk').addEventListener('change', function(){
     restrictToTopPlayers = this.checked;
     saveState();
+    try { renderGameStacks(); } catch(e){}
   });
   document.getElementById('bringBackChk').addEventListener('change', function(){
     stackSettings.bringBack = this.checked;

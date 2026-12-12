@@ -572,13 +572,6 @@
     <div class="games-grid" id="gamesGrid"></div>
   </section>
 
-  <section id="gameStackSection">
-    <div class="section-head">
-      <h2><span class="section-toggle" data-toggle-section="gameStackSection">&#9660;</span> Game stacks</h2>
-      <div class="sub">Which games are most likely to be the slate's top scorers, and how much of the field is stacking them. In your 2025-26 contest files, top lineups had their stack in one of the slate's 2 highest-scoring games on 63 of 89 slates, with QB+2 and a bring-back from one game.</div>
-    </div>
-    <div id="gameStackView" style="overflow-x:auto;"></div>
-  </section>
 
   <section id="playerPoolSection">
     <div class="section-head">
@@ -708,6 +701,13 @@
     </div>
     <div class="tp-tabs" id="tpTabs"></div>
     <div class="tp-list" id="tpList"></div>
+  </section>
+  <section id="gameStackSection">
+    <div class="section-head">
+      <h2><span class="section-toggle" data-toggle-section="gameStackSection">&#9660;</span> Game stacks</h2>
+      <div class="sub">Which games are most likely to be the slate's top scorers, and how much of the field is stacking them. In your 2025-26 contest files, top lineups had their stack in one of the slate's 2 highest-scoring games on 63 of 89 slates, with QB+2 and a bring-back from one game.</div>
+    </div>
+    <div id="gameStackView" style="overflow-x:auto;"></div>
   </section>
 
   <section id="lineupsSection">
@@ -4909,6 +4909,8 @@
   var STACK_SD = 13, stackShootCache = { key: null, p: {} };
   var stackQueue = [];            // [{ids:[qb, rec, rec, bb], n: lineups}] - combos waiting for the lineup generator
   var stackOpen = {};
+  var stackSort = { key: 'sh', dir: -1 }, comboSort = { key: 'full', dir: -1 };   // clickable column sorts
+  var stackShown = {};            // game key -> combos as displayed (buttons point into this)
   var stackRbMin = 11;            // RBs projected at least this many points can be part of a combo (0 = no RBs)             // game key -> combos row expanded
   function stackProj(p){
     var c = combinedMarketProjection(p); if (c && c.fp > 0) return c.fp;
@@ -5093,7 +5095,25 @@
       var favSide = s.away.implied >= s.home.implied ? g.away : g.home;
       var st = players.length ? teamStack(favSide, favSide === g.away ? g.home : g.away) : null;
       return { k: k, g: g, s: s, sh: sh, field: fieldPct, share: sh / shootTot * 100, mv: mv, favSide: favSide, st: st };
-    }).sort(function(a, b){ return b.sh - a.sh; });
+    });
+    var gameVal = {
+      game: function(r){ return r.g.away + '@' + r.g.home; }, total: function(r){ return r.g.total; },
+      imp: function(r){ return Math.max(r.s.away.implied, r.s.home.implied); }, sh: function(r){ return r.sh; },
+      field: function(r){ return r.field; }, share: function(r){ return r.share; },
+      stack: function(r){ return r.st ? r.st.text : null; }, pts: function(r){ return r.st ? r.st.pts : null; }, sal: function(r){ return r.st ? r.st.sal : null; }
+    };
+    function sortBy(arr, fn, dir){
+      return arr.sort(function(a, b){
+        var x = fn(a), y = fn(b);
+        if (x == null && y == null) return 0; if (x == null) return 1; if (y == null) return -1;   // blanks last either way
+        return (typeof x === 'string' ? x.localeCompare(y) : x - y) * dir;
+      });
+    }
+    sortBy(rows, gameVal[stackSort.key] || gameVal.sh, stackSort.dir);
+    function th(key, label, title, left, sortObj, attr){
+      var on = sortObj.key === key;
+      return '<th ' + attr + '="' + key + '" style="cursor:pointer;user-select:none;' + (left ? 'text-align:left;' : '') + '" title="' + (title || '') + ' (click to sort)">' + label + (on ? (sortObj.dir < 0 ? ' &#9660;' : ' &#9650;') : '') + '</th>';
+    }
     var rq = stackQueueResolved(), qTotal = rq.reduce(function(a, x){ return a + x.q.n; }, 0);
     var html = '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12px;">' +
       '<label title="RBs projected at or above this can be one of the QB\'s 2 teammates or the bring-back. 0 = WR/TE only. (In your contest files an RB in the stack was neutral to slightly negative on average - worth it when the RB projects well.)">Include RBs projected &ge;</label>' +
@@ -5108,18 +5128,29 @@
           '<span>' + stackShortName(x.list[0]) + ' + ' + stackShortName(x.list[1]) + ', ' + stackShortName(x.list[2]) + ' &middot; BB ' + stackShortName(x.list[3]) + '</span>' +
           '<span class="mono sub">' + pts.toFixed(1) + ' pts &middot; $' + sal.toLocaleString() + '</span><button data-sq-del="' + i + '" style="font-size:11px;padding:1px 6px;">&times;</button></div>';
       }).join('') + '</div>' : '') + '</div>';
+    var G = 'data-gs-sort';
     html += '<table style="width:100%;font-size:12px;"><thead><tr>' +
-      '<th style="text-align:left;">Game</th><th title="Betting total. The arrow is the move since the first line loaded.">Total</th><th>Implied</th>' +
-      '<th title="Chance this game is one of the slate\'s 2 highest-scoring games, simulated from the betting totals. The betting total was the only pre-game input that predicted shootouts in 2024-26.">Shootout %</th>' +
-      '<th title="Share of field lineups expected to stack this game: projected ownership of its QBs. In your contest files the field\'s stack share tracked shootout odds closely, and low-owned stacks with good odds did NOT win more often than their share.">Field stack %</th>' +
-      '<th title="For multi-entry: a split of your stacks in proportion to shootout odds (adds to 100%).">Suggested split</th>' +
-      '<th style="text-align:left;" title="QB + his top 2 pass catchers by projection (WR/TE only here; open Combos for RB versions), plus the opponent\'s top pass catcher as a bring-back (QB+2 + bring-back won most often).">Top stack (higher-implied team)</th><th>Proj</th><th>Salary</th></tr></thead><tbody>' +
+      th('game', 'Game', '', true, stackSort, G) + th('total', 'Total', 'Betting total. The arrow is the move since the first line loaded.', false, stackSort, G) +
+      th('imp', 'Implied', 'Sorts by the higher team total', false, stackSort, G) +
+      th('sh', 'Shootout %', 'Chance this game is one of the slate\'s 2 highest-scoring games, simulated from the betting totals. The betting total was the only pre-game input that predicted shootouts in 2024-26.', false, stackSort, G) +
+      th('field', 'Field stack %', 'Share of field lineups expected to stack this game: projected ownership of its QBs. In your contest files the field\'s stack share tracked shootout odds closely, and low-owned stacks with good odds did NOT win more often than their share.', false, stackSort, G) +
+      th('share', 'Suggested split', 'For multi-entry: a split of your stacks in proportion to shootout odds (adds to 100%).', false, stackSort, G) +
+      th('stack', 'Top stack (higher-implied team)', 'QB + his top 2 pass catchers by projection (WR/TE only here; open Combos for RB versions), plus the opponent\'s top pass catcher as a bring-back (QB+2 + bring-back won most often).', true, stackSort, G) +
+      th('pts', 'Proj', '', false, stackSort, G) + th('sal', 'Salary', '', false, stackSort, G) + '</tr></thead><tbody>' +
       rows.map(function(r){
         var mv = r.mv == null || Math.abs(r.mv) < 0.25 ? '' : ' <span style="color:' + (r.mv > 0 ? 'var(--good,#2a9d55)' : 'var(--bad,#c0392b)') + ';" title="Moved ' + (r.mv > 0 ? 'up ' : 'down ') + Math.abs(r.mv) + ' since the first line loaded (' + r.g.openTotal + ')">' + (r.mv > 0 ? '&#9650;' : '&#9660;') + Math.abs(r.mv) + '</span>';
         var open = !!stackOpen[r.k];
         var combos = open && players.length ? stackCombos(r.g, 10) : [];
+        var cVal = { qb: function(c){ return c.list[0].name + c.list[1].name + c.list[2].name; }, bb: function(c){ return c.list[3].name; },
+                     pts: function(c){ return c.pts; }, sal: function(c){ return c.sal; }, full: function(c){ return c.full; }, left: function(c){ return c.left; }, own: function(c){ return c.own; } };
+        sortBy(combos, cVal[comboSort.key] || cVal.full, comboSort.dir);
+        stackShown[r.k] = combos;
+        var C = 'data-cs-sort';
         var sub = !open ? '' : '<tr><td colspan="9" style="padding:4px 0 10px 18px;">' + (combos.length ?
-          '<table style="width:100%;font-size:12px;"><thead><tr><th style="text-align:left;">QB + 2</th><th style="text-align:left;">Bring-back</th><th title="The 4 players\' projection">Stack proj</th><th>Salary</th><th title="Projection of the best full lineup that can be built around this combo with your pool (Top Players only if that restriction is on). Combos are ranked by this; combos that can\'t make a legal lineup are hidden.">Best lineup</th><th title="Salary left over in that best lineup">Left</th><th title="Average Proj Own of the 4 players">Avg own</th><th></th></tr></thead><tbody>' +
+          '<table style="width:100%;font-size:12px;"><thead><tr>' + th('qb', 'QB + 2', 'Sorts by name', true, comboSort, C) + th('bb', 'Bring-back', 'Sorts by name', true, comboSort, C) +
+          th('pts', 'Stack proj', 'The 4 players\' projection', false, comboSort, C) + th('sal', 'Salary', '', false, comboSort, C) +
+          th('full', 'Best lineup', 'Projection of the best full lineup that can be built around this combo with your pool (Top Players only if that restriction is on). The 10 shown are the 10 best by this; combos that can\'t make a legal lineup are hidden.', false, comboSort, C) +
+          th('left', 'Left', 'Salary left over in that best lineup', false, comboSort, C) + th('own', 'Avg own', 'Average Proj Own of the 4 players', false, comboSort, C) + '<th></th></tr></thead><tbody>' +
           combos.map(function(c, ci){
             var nm = function(p){ return stackShortName(p) + (p.position === 'RB' ? ' <span class="sub" style="font-size:10px;">RB</span>' : ''); };
             return '<tr><td style="text-align:left;">' + nm(c.list[0]) + ' + ' + nm(c.list[1]) + ', ' + nm(c.list[2]) + '</td>' +
@@ -5141,8 +5172,15 @@
       '<div class="sub" style="margin-top:6px;font-size:11px;">Build: QB+2 with 1 bring-back, all from one game; leave secondary mini-stacks off and keep the RB out of the stack. ' +
       'Low field stack % on its own is not a reason to play a game - in 917 game-contest pairs, those stacks won less often than their share.</div>';
     view.innerHTML = html;
-    var comboCache = {};
-    function comboAt(ref){ var k = ref.split('|'); if (!comboCache[k[0]]) comboCache[k[0]] = stackCombos(list.find(function(g){ return g.away + '@' + g.home === k[0]; }), 10); return comboCache[k[0]][+k[1]]; }
+    function comboAt(ref){ var k = ref.split('|'); return (stackShown[k[0]] || [])[+k[1]]; }
+    function bindSort(attr, obj, defDir){
+      view.querySelectorAll('[' + attr + ']').forEach(function(h){ h.addEventListener('click', function(){
+        var key = h.getAttribute(attr);
+        if (obj.key === key) obj.dir = -obj.dir; else { obj.key = key; obj.dir = (key === 'game' || key === 'stack' || key === 'qb' || key === 'bb') ? 1 : -1; }
+        renderGameStacks();
+      }); });
+    }
+    bindSort('data-gs-sort', stackSort); bindSort('data-cs-sort', comboSort);
     view.querySelectorAll('[data-sc-open]').forEach(function(b){ b.addEventListener('click', function(){ var k = b.getAttribute('data-sc-open'); stackOpen[k] = !stackOpen[k]; renderGameStacks(); }); });
     view.querySelectorAll('[data-sc-place]').forEach(function(b){ b.addEventListener('click', function(){ var c = comboAt(b.getAttribute('data-sc-place')); if (c) stackPlace(c.list); }); });
     view.querySelectorAll('[data-sc-queue]').forEach(function(b){ b.addEventListener('click', function(){ var c = comboAt(b.getAttribute('data-sc-queue')); if (c) stackAddToQueue(c.list); }); });

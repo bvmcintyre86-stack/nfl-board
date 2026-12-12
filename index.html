@@ -572,6 +572,14 @@
     <div class="games-grid" id="gamesGrid"></div>
   </section>
 
+  <section id="gameStackSection">
+    <div class="section-head">
+      <h2><span class="section-toggle" data-toggle-section="gameStackSection">&#9660;</span> Game stacks</h2>
+      <div class="sub">Which games are most likely to be the slate's top scorers, and how much of the field is stacking them. In your 2025-26 contest files, top lineups had their stack in one of the slate's 2 highest-scoring games on 63 of 89 slates, with QB+2 and a bring-back from one game.</div>
+    </div>
+    <div id="gameStackView" style="overflow-x:auto;"></div>
+  </section>
+
   <section id="playerPoolSection">
     <div class="section-head">
       <h2><span class="section-toggle" data-toggle-section="playerPoolSection">&#9660;</span> Player pool</h2>
@@ -4172,7 +4180,8 @@
     games.push({
       id: Date.now()+Math.random(),
       away: away, home: home, total: total,
-      favorite: fav, spread: Math.abs(spread)
+      favorite: fav, spread: Math.abs(spread),
+      openTotal: total, openSpread: Math.abs(spread), openFav: fav
     });
 
     document.getElementById('gAway').value='';
@@ -4889,8 +4898,93 @@
     inner.style.minHeight = card.classList.contains('flipped') ? MU_BACK_H + 'px' : '';
   }
 
+
+  // ── Game stacks board ──
+  // Shootout %: chance a game is one of the slate's 2 highest-scoring games. Each game's final total is drawn
+  // around its betting total (sd 13 points, the spread of real totals around the line in 2024-26) and games
+  // are ranked within each simulated slate. Pace, pass rate, team efficiency and weather added nothing to the
+  // betting total when tested on 673 games, so the market total is the input.
+  // Field stack %: share of lineups expected to stack the game = projected ownership of the game's QBs
+  // (about 94% of field lineups stack their QB with a teammate).
+  var STACK_SD = 13, stackShootCache = { key: null, p: {} };
+  function stackProj(p){
+    var c = combinedMarketProjection(p); if (c && c.fp > 0) return c.fp;
+    var m = modelProjection(p); if (m && m.fp > 0) return m.fp;
+    return p.fppg || 0;
+  }
+  function stackShootout(list){
+    var key = list.map(function(g){ return g.away + g.home + g.total; }).join('|');
+    if (stackShootCache.key === key) return stackShootCache.p;
+    var n = list.length, hits = new Array(n).fill(0), S = 20000, seed = 12345;
+    function rnd(){ seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+    function norm(){ var u = rnd() || 1e-9, v = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+    var vals = new Array(n);
+    for (var s = 0; s < S; s++){
+      var a = -1, b = -1;
+      for (var i = 0; i < n; i++){ vals[i] = list[i].total + STACK_SD * norm(); if (a < 0 || vals[i] > vals[a]){ b = a; a = i; } else if (b < 0 || vals[i] > vals[b]) b = i; }
+      hits[a]++; if (b >= 0) hits[b]++;
+    }
+    var out = {}; list.forEach(function(g, i){ out[g.away + '@' + g.home] = hits[i] / S; });
+    stackShootCache = { key: key, p: out };
+    return out;
+  }
+  function renderGameStacks(){
+    var sec = document.getElementById('gameStackSection'), view = document.getElementById('gameStackView');
+    if (!sec || !view) return;
+    sec.style.display = slateMode === 'main' ? '' : 'none';
+    if (slateMode !== 'main') return;
+    var inPool = {}; players.forEach(function(p){ if (p.salary > 0) inPool[p.team] = 1; });
+    var list = games.filter(function(g){ return g.total > 0 && (!players.length || inPool[g.away] || inPool[g.home]); });
+    if (list.length < 2){ view.innerHTML = '<div class="sub">Load the slate\'s games (Game environment) to see this.</div>'; return; }
+    var shoot = stackShootout(list);
+    var haveOwn = players.some(function(p){ return p.projOwn != null; });
+    var qbOwn = {}; players.forEach(function(p){ if (p.position === 'QB' && p.projOwn != null && !isOut(p)) qbOwn[p.team] = (qbOwn[p.team] || 0) + p.projOwn; });
+    var ownTot = Object.keys(qbOwn).reduce(function(a, t){ return a + qbOwn[t]; }, 0) || 1;
+    var shootTot = list.reduce(function(a, g){ return a + shoot[g.away + '@' + g.home]; }, 0) || 1;
+    function teamStack(team, opp){
+      var pool = players.filter(function(p){ return p.salary > 0 && !isOut(p); });
+      var qb = pool.filter(function(p){ return p.team === team && p.position === 'QB'; }).sort(function(a, b){ return b.salary - a.salary; })[0];
+      if (!qb) return null;
+      var rec = pool.filter(function(p){ return p.team === team && (p.position === 'WR' || p.position === 'TE'); }).sort(function(a, b){ return stackProj(b) - stackProj(a); }).slice(0, 2);
+      var bb = pool.filter(function(p){ return p.team === opp && (p.position === 'WR' || p.position === 'TE'); }).sort(function(a, b){ return stackProj(b) - stackProj(a); })[0];
+      var pts = stackProj(qb) + rec.reduce(function(a, p){ return a + stackProj(p); }, 0) + (bb ? stackProj(bb) : 0);
+      var sal = qb.salary + rec.reduce(function(a, p){ return a + p.salary; }, 0) + (bb ? bb.salary : 0);
+      var ln = function(p){ return p.name.replace(/^(\S)\S*\s/, '$1. '); };
+      return { text: ln(qb) + ' + ' + rec.map(ln).join(', ') + (bb ? ' &middot; BB ' + ln(bb) : ''), pts: pts, sal: sal };
+    }
+    var rows = list.map(function(g){
+      var k = g.away + '@' + g.home, s = gameSides(g);
+      var sh = shoot[k], fieldPct = haveOwn ? ((qbOwn[g.away] || 0) + (qbOwn[g.home] || 0)) / ownTot * 100 : null;
+      var mv = g.openTotal != null && g.total != null ? g.total - g.openTotal : null;
+      var favSide = s.away.implied >= s.home.implied ? g.away : g.home;
+      var st = players.length ? teamStack(favSide, favSide === g.away ? g.home : g.away) : null;
+      return { k: k, g: g, s: s, sh: sh, field: fieldPct, share: sh / shootTot * 100, mv: mv, favSide: favSide, st: st };
+    }).sort(function(a, b){ return b.sh - a.sh; });
+    var html = '<table style="width:100%;font-size:12px;"><thead><tr>' +
+      '<th style="text-align:left;">Game</th><th title="Betting total. The arrow is the move since the first line loaded.">Total</th><th>Implied</th>' +
+      '<th title="Chance this game is one of the slate\'s 2 highest-scoring games, simulated from the betting totals. The betting total was the only pre-game input that predicted shootouts in 2024-26.">Shootout %</th>' +
+      '<th title="Share of field lineups expected to stack this game: projected ownership of its QBs. In your contest files the field\'s stack share tracked shootout odds closely, and low-owned stacks with good odds did NOT win more often than their share.">Field stack %</th>' +
+      '<th title="For multi-entry: a split of your stacks in proportion to shootout odds (adds to 100%).">Suggested split</th>' +
+      '<th style="text-align:left;" title="QB + his top 2 pass catchers by projection, plus the opponent\'s top pass catcher as a bring-back (QB+2 + bring-back won most often).">Top stack (higher-implied team)</th><th>Proj</th><th>Salary</th></tr></thead><tbody>' +
+      rows.map(function(r){
+        var mv = r.mv == null || Math.abs(r.mv) < 0.25 ? '' : ' <span style="color:' + (r.mv > 0 ? 'var(--good,#2a9d55)' : 'var(--bad,#c0392b)') + ';" title="Moved ' + (r.mv > 0 ? 'up ' : 'down ') + Math.abs(r.mv) + ' since the first line loaded (' + r.g.openTotal + ')">' + (r.mv > 0 ? '&#9650;' : '&#9660;') + Math.abs(r.mv) + '</span>';
+        return '<tr><td style="text-align:left;font-weight:600;">' + r.g.away + ' @ ' + r.g.home + '</td>' +
+          '<td class="mono">' + r.g.total + mv + '</td>' +
+          '<td class="mono">' + r.g.away + ' ' + r.s.away.implied.toFixed(1) + ' / ' + r.g.home + ' ' + r.s.home.implied.toFixed(1) + '</td>' +
+          '<td class="mono" style="font-weight:600;">' + Math.round(r.sh * 100) + '%</td>' +
+          '<td class="mono">' + (r.field == null ? '<span title="Needs Proj Own (load the player pool and props).">—</span>' : r.field.toFixed(0) + '%') + '</td>' +
+          '<td class="mono">' + r.share.toFixed(0) + '%</td>' +
+          '<td style="text-align:left;">' + (r.st ? r.st.text : '—') + '</td>' +
+          '<td class="mono">' + (r.st ? r.st.pts.toFixed(1) : '') + '</td><td class="mono">' + (r.st ? '$' + r.st.sal.toLocaleString() : '') + '</td></tr>';
+      }).join('') + '</tbody></table>' +
+      '<div class="sub" style="margin-top:6px;font-size:11px;">Build: QB+2 with 1 bring-back, all from one game; leave secondary mini-stacks off and keep the RB out of the stack. ' +
+      'Low field stack % on its own is not a reason to play a game - in 917 game-contest pairs, those stacks won less often than their share.</div>';
+    view.innerHTML = html;
+  }
+
   function renderGames(){
     setTimeout(weatherEnsure, 0);
+    setTimeout(function(){ try { renderGameStacks(); } catch(e){} }, 0);
     var grid = document.getElementById('gamesGrid');
     grid.innerHTML = '';
     var maxImplied = 1;
@@ -8015,6 +8109,7 @@
   function renderTable(){
     var body = document.getElementById('poolBody');
     try { ownProjectPool(); } catch(e){ console.warn('projected ownership failed', e); }
+    try { renderGameStacks(); } catch(e){ console.warn('game stacks board failed', e); }
     var empty = document.getElementById('poolEmpty');
     var search = filterSearch;
     var posF   = filterPos;
@@ -9244,7 +9339,8 @@
       var exists = games.some(function(g){return g.home===home && g.away===away;});
       if (!exists){
         games.push({id:Date.now()+added, away:away, home:home, total:total,
-          spread:Math.abs(spread), favorite:fav, kickoff:ev.eventStart||null, _eid:eid});
+          spread:Math.abs(spread), favorite:fav, kickoff:ev.eventStart||null, _eid:eid,
+          openTotal:total || null, openSpread:Math.abs(spread), openFav:fav});
         added++;
       }
     });
@@ -9283,6 +9379,8 @@
         var eid = evMap[g.away+'@'+g.home] || g._eid;
         if (!eid) return;
         var sm = spreadMap[eid]; var tot = totalMap[eid];
+        if (g.openTotal == null && g.total) g.openTotal = g.total;   // first line we saw = "open" for the move column
+        if (g.openSpread == null){ g.openSpread = g.spread; g.openFav = g.favorite; }
         if (sm !== undefined){ g.spread=sm.spread; g.favorite=sm.fav; updated++; }
         if (tot !== undefined){ g.total=tot; if (sm===undefined) updated++; }
       });

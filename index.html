@@ -4312,6 +4312,9 @@
       var m = usageData[k[0]], c = Object.keys(m).length;
       if (c){ parts.push(k[1] + ' ' + c); Object.keys(m).forEach(function(q){ if (m[q].games > mx) mx = m[q].games; }); }
     });
+    // Team defenses play every game, so their games count maps cleanly to a week (see pffWeekOfGame).
+    var dk = Object.keys(usageData.dst || {});
+    if (dk.length){ mx = 0; dk.forEach(function(t){ var w = pffWeekOfGame(t, usageData.dst[t].games); if (w > mx) mx = w; }); }
     if (!parts.length) return '';
     return parts.join(' · ') + ' · through Week ' + mx + shortLoadStatus(1, usageData.loadedAt).replace(/^1 players?/, '');
   }
@@ -4502,13 +4505,31 @@
     saveState();
   }
 
-  // Last week the uploaded grades cover: the most games any team has played
-  // (wins + losses + ties). A team coming off a bye has one fewer.
+  // PFF only gives games played. Once every team has had its bye, games played is one less than the
+  // week (13 games after Week 14), so turn a team's games-played count into the week of its Nth game using
+  // the game logs; without game logs, fall back to the games-played count.
+  var _teamWeeksCache = null;
+  function pffWeekOfGame(team, gp){
+    if (!_teamWeeksCache){
+      _teamWeeksCache = {};
+      try {
+        var GL = typeof NFL_GAMELOGS !== 'undefined' && NFL_GAMELOGS.players;   // a top-level const, not on window
+        if (GL) Object.keys(GL).forEach(function(k){
+          (GL[k].w || []).forEach(function(r){ var t = normalizeTeam(r[r.length - 1]); (_teamWeeksCache[t] = _teamWeeksCache[t] || {})[r[0]] = 1; });
+        });
+      } catch(e){}
+    }
+    var wks = _teamWeeksCache[normalizeTeam(team)];
+    if (!wks || !(gp > 0)) return gp;
+    var list = Object.keys(wks).map(Number).sort(function(a, b){ return a - b; });
+    return list.length >= gp ? list[gp - 1] : gp;
+  }
   function gradesThroughWeek(){
     var mx = 0;
     Object.keys(teamGrades).forEach(function(k){
       var t = teamGrades[k], gp = (t.wins||0) + (t.losses||0) + (t.ties||0);
-      if (gp > mx) mx = gp;
+      var week = pffWeekOfGame(t.abbreviation || k, gp);
+      if (week > mx) mx = week;
     });
     return mx;
   }

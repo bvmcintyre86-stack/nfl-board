@@ -4933,7 +4933,6 @@
   var stackSort = { key: 'sh', dir: -1 }, comboSort = { key: 'full', dir: -1 };   // clickable column sorts
   var stackShown = {};            // game key -> combos as displayed (buttons point into this)
   var stackRbMin = 11;
-  var pairMaxExp = 60;             // max % of built lineups any one one-off player can appear in
   var pairOpen = {};               // queued combo index -> pairings expanded            // RBs projected at least this many points can be part of a combo (0 = no RBs)             // game key -> combos row expanded
   function stackProj(p){
     var c = combinedMarketProjection(p); if (c && c.fp > 0) return c.fp;
@@ -5094,9 +5093,15 @@
   // construction rules from your studies: no players from the stack's game (the stack already covers it), no defense
   // facing your stack or your one-offs, and at most 1 sub-$6K WR under 15% projected ownership.
   function pairOneOffs(){
-    var tp = Object.values(topPlayers || {});
-    return (tp.length ? tp : players).filter(function(p){ return p.salary > 0 && !isOut(p); });
+    var tpIds = Object.keys(topPlayers || {});
+    var base = tpIds.length ? players.filter(function(p){ return topPlayers[p.id]; }) : players;   // live pool objects
+    return base.filter(function(p){ return p.salary > 0 && !isOut(p); });
   }
+  // Tiers drive the pairing builder: a small nudge toward higher tiers when ranking fills, and a max exposure
+  // per tier (Tier 1 = core). Players starred without a tier use the Tier 3 cap.
+  var pairTierCap = { 1: 60, 2: 35, 3: 20 }, PAIR_TIER_BOOST = { 1: 4, 2: 2, 3: 0 };
+  var PAIR_MAX_LEFT = 400, PAIR_PREF_LEFT = 300;   // salary left: never more than $400, ideally $300 or less
+  function pairTier(p){ var t = topPlayers && topPlayers[p.id] ? (topPlayers[p.id].tier || 0) : 0; return t >= 1 && t <= 3 ? t : 3; }
   function pairOppMap(){
     var opp = {}; games.forEach(function(g){ opp[g.away] = g.home; opp[g.home] = g.away; }); return opp;
   }
@@ -5108,15 +5113,22 @@
     var empty = activeSLOT_DEFS.filter(function(sd){ return !lu[sd.key]; });
     var budget = salaryCap - list.reduce(function(a, p){ return a + p.salary; }, 0);
     var pc = {}; var proj = function(p){ if (pc[p.id] == null) pc[p.id] = stackProj(p); return pc[p.id]; };
-    var lists = empty.map(function(sd){ return pool.filter(function(p){ return sd.eligible.indexOf(p.position) !== -1; }).sort(function(a, b){ return proj(b) - proj(a); }).slice(0, 14); });
+    var hasTiers = Object.keys(topPlayers || {}).length > 0;
+    var score = function(p){ return proj(p) + (hasTiers ? PAIR_TIER_BOOST[pairTier(p)] : 0); };   // ranking only; shown projections stay true
+    var lists = empty.map(function(sd){ return pool.filter(function(p){ return sd.eligible.indexOf(p.position) !== -1; }).sort(function(a, b){ return score(b) - score(a); }).slice(0, 14); });
     pairFills.lastNeed = null; pairFills.lastBudget = budget;
     pairFills.lastMissing = empty.filter(function(_, i){ return !lists[i].length; }).map(function(sd){ return sd.key.replace(/\d+$/, ''); });
     if (lists.some(function(l){ return !l.length; })) return [];
     pairFills.lastMissing = [];
     var order = empty.map(function(_, i){ return i; }).sort(function(a, b){ return lists[a].length - lists[b].length; });
-    var maxP = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, proj(p)); }, 0); });
+    var maxP = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, score(p)); }, 0); });
     var minS = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.min(m, p.salary); }, Infinity); });
-    var sufP = [], sufS = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; }
+    var maxS = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, p.salary); }, 0); });
+    var sufP = [], sufS = [], sufMax = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; sufMax[k] = k === order.length ? 0 : sufMax[k + 1] + maxS[k]; }
+    // Salary: every lineup spends at least $400 under the cap ($59,600 of $60,000); spending $300 or less under
+    // ($59,700+) is preferred - lineups in the $59,600s rank a point and a half lower.
+    var minFill = budget - PAIR_MAX_LEFT, prefFill = budget - PAIR_PREF_LEFT;
+    pairFills.lastFloorMiss = sufMax[0] < minFill;
     var best = [], taken = {}, pick = [], nodes = 0, seenKeys = {};
     var cheapLow = function(p){ return p.position === 'WR' && p.salary < 6000 && p.projOwn != null && p.projOwn < 15; };
     var baseCheap = list.filter(cheapLow).length;
@@ -5131,19 +5143,22 @@
           if (stackTeams[dfn.team] || pick.some(function(p){ return p !== dfn && p.team === faces; })) return;
         }
         if (baseCheap + pick.filter(cheapLow).length > 1) return;
+        if (sal < minFill) return;
+        if (sal < prefFill) pts -= 1.5;
         var key = pick.map(function(p){ return p.id; }).sort().join(',');      // RB2/FLEX swaps are the same lineup
         if (seenKeys[key]) return; seenKeys[key] = 1;
-        best.push({ pts: pts, sal: sal, players: pick.slice() });
+        best.push({ pts: pts, truePts: pick.reduce(function(a, q){ return a + proj(q); }, 0), sal: sal, players: pick.slice() });
         best.sort(function(a, b){ return b.pts - a.pts; }); if (best.length > K) best.pop();
         return;
       }
       if (pts + sufP[k] <= kth()) return;
+      if (sal + sufMax[k] < minFill) return;                               // can't reach the salary floor from here
       var l = lists[order[k]];
       for (var i = 0; i < l.length; i++){
         var p = l[i]; if (taken[p.id]) continue;
         if (sal + p.salary + sufS[k + 1] > budget) continue;
         taken[p.id] = 1; pick.push(p);
-        dfs(k + 1, pts + proj(p), sal + p.salary);
+        dfs(k + 1, pts + score(p), sal + p.salary);
         pick.pop(); taken[p.id] = 0;
       }
     })(0, 0, 0);
@@ -5151,7 +5166,7 @@
     pairFills.lastNeed = sufS[0]; pairFills.lastBudget = budget;
     return best.map(function(b){
       var own = list.concat(b.players).filter(function(p){ return p.projOwn != null; });
-      return { players: b.players, oneOffPts: b.pts, total: b.pts + stackPts, left: budget - b.sal,
+      return { players: b.players, oneOffPts: b.truePts, total: b.truePts + stackPts, left: budget - b.sal,
                own: own.length ? own.reduce(function(a, p){ return a + p.projOwn; }, 0) : null };
     });
   }
@@ -5173,7 +5188,7 @@
     if (!confirm('Build ' + total + ' lineup' + (total > 1 ? 's' : '') + ' from your queued stacks + best one-off pairings? This replaces Lineup 1 onward.')) return;
     // Round-robin across stacks (so the first stack can't use up the shared one-offs), each time taking that
     // stack's best remaining fill that keeps every one-off under the max exposure.
-    var cap = Math.max(1, Math.floor(total * pairMaxExp / 100)), use = {}, out = [], short = [], capped = {};
+    var capOf = function(p){ return Math.max(1, Math.floor(total * pairTierCap[pairTier(p)] / 100)); }, use = {}, out = [], short = [], capped = {};
     var jobs = rq.map(function(x){ return { x: x, fills: pairFills(x.list, Math.max(60, x.q.n * 12)), next: 0, got: 0 }; });
     var progress = true;
     while (progress){
@@ -5182,7 +5197,7 @@
         if (j.got >= j.x.q.n) return;
         while (j.next < j.fills.length){
           var f = j.fills[j.next++];
-          var over = f.players.filter(function(p){ return (use[p.id] || 0) >= cap; });
+          var over = f.players.filter(function(p){ return (use[p.id] || 0) >= capOf(p); });
           if (over.length){ over.forEach(function(p){ capped[p.name] = 1; }); continue; }
           f.players.forEach(function(p){ use[p.id] = (use[p.id] || 0) + 1; });
           out.push(pairLineup(j.x.list, f)); j.got++; progress = true; break;
@@ -5194,7 +5209,7 @@
     if (!out.length){ setMsg('No legal pairings found - star more one-off players or loosen the max exposure.'); return; }
     lineups = out.slice(0, MAX_LINEUPS); activeIdx = 0; lineup = lineups[0];
     saveState(); renderLuTabs(); refreshLineupUI(); renderTable();
-    setMsg('Built ' + out.length + ' lineup' + (out.length > 1 ? 's' : '') + ' from stack + one-off pairings (no one-off in more than ' + pairMaxExp + '%).' +
+    setMsg('Built ' + out.length + ' lineup' + (out.length > 1 ? 's' : '') + ' from stack + one-off pairings (one-off max: Tier 1 ' + pairTierCap[1] + '%, Tier 2 ' + pairTierCap[2] + '%, Tier 3 ' + pairTierCap[3] + '%).' +
       (short.length ? ' Not enough different pairings for: ' + short.join('; ') + ' - star more one-offs or raise the max exposure.' : ''));
   }
 
@@ -5254,7 +5269,8 @@
       if (!fills.length){
         var why = pairFills.lastMissing && pairFills.lastMissing.length ? 'no ' + pairFills.lastMissing.join('/') + ' among your one-offs outside this game'
           : pairFills.lastNeed != null && pairFills.lastNeed > pairFills.lastBudget ? 'your cheapest one-offs cost $' + pairFills.lastNeed.toLocaleString() + ' for the open spots but only $' + pairFills.lastBudget.toLocaleString() + ' is left - star some cheaper plays'
-          : 'every fill breaks a rule (defense facing your players, or 2 cheap low-owned WRs)';
+          : pairFills.lastFloorMiss ? 'even your most expensive one-offs leave more than $' + PAIR_MAX_LEFT + ' unspent - star some pricier plays'
+          : 'no fill spends within $' + PAIR_MAX_LEFT + ' of the cap without breaking a rule (defense facing your players, or 2 cheap low-owned WRs) - star a few more one-offs at different prices';
         return '<div class="sub" style="margin:2px 0 6px 60px;font-size:11px;">No legal fill: ' + why + '.</div>';
       }
       var nm = function(p){ return stackShortName(p) + ' <span class="sub" style="font-size:10px;">' + (p.position === 'DEF' ? 'DEF' : p.position) + '</span>'; };
@@ -5271,7 +5287,8 @@
       '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;"><b style="font-size:12px;">Stack queue</b>' +
       '<span class="sub" style="font-size:11px;">' + (rq.length ? rq.length + ' combo' + (rq.length > 1 ? 's' : '') + ', ' + qTotal + ' lineup' + (qTotal > 1 ? 's' : '') : 'Empty - open a game\'s combos and click + Queue') + '</span>' +
       (rq.length ? '<button class="primary" id="pairBuildBtn" style="font-size:12px;" title="Each lineup = a queued stack + the best combination of your one-offs (Top Players outside that game). Uses each stack\'s count.">Build ' + qTotal + ' from best pairings</button>' +
-        '<label class="sub" style="font-size:11px;" title="No one-off player in more than this share of the built lineups">One-off max <input type="number" id="pairMaxExpInp" min="10" max="100" step="5" value="' + pairMaxExp + '" style="width:48px;">%</label>' +
+        '<span class="sub" style="font-size:11px;" title="Most a one-off can appear in the built lineups, by your Top Players tier (Tier 1 = core). Starred players without a tier use the Tier 3 cap. Higher tiers also get a small nudge when fills are ranked.">One-off max: ' +
+          [1, 2, 3].map(function(t){ return 'T' + t + ' <input type="number" data-pair-cap="' + t + '" min="5" max="100" step="5" value="' + pairTierCap[t] + '" style="width:44px;">%'; }).join(' ') + '</span>' +
         '<button id="stackGenBtn" style="font-size:12px;" title="The older way: optimizer fills the rest around each stack">Generate with optimizer</button><button id="stackClearBtn" style="font-size:12px;">Clear queue</button>' : '') + '</div>' +
       (rq.length ? '<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;">' + rq.map(function(x, i){
         var sal = x.list.reduce(function(a, p){ return a + p.salary; }, 0), pts = x.list.reduce(function(a, p){ return a + stackProj(p); }, 0);
@@ -5349,7 +5366,7 @@
       saveState(); refreshLineupUI(); renderTable(); setMsg('Placed the full pairing in Lineup ' + (activeIdx + 1) + '.');
     }); });
     var pbb = document.getElementById('pairBuildBtn'); if (pbb) pbb.addEventListener('click', pairBuildAll);
-    var pme = document.getElementById('pairMaxExpInp'); if (pme) pme.addEventListener('change', function(){ pairMaxExp = Math.max(10, Math.min(100, parseInt(pme.value, 10) || 60)); saveState(); });
+    view.querySelectorAll('[data-pair-cap]').forEach(function(inp){ inp.addEventListener('change', function(){ var t = +inp.getAttribute('data-pair-cap'); pairTierCap[t] = Math.max(5, Math.min(100, parseInt(inp.value, 10) || pairTierCap[t])); saveState(); }); });
     var gb = document.getElementById('stackGenBtn'); if (gb) gb.addEventListener('click', stackGenerateFromQueue);
     var cb = document.getElementById('stackClearBtn'); if (cb) cb.addEventListener('click', function(){ stackQueue = []; saveState(); renderGameStacks(); });
   }
@@ -5772,7 +5789,7 @@
         sgBuild: sgBuild,
         stackQueue: stackQueue,
         stackRbMin: stackRbMin,
-        pairMaxExp: pairMaxExp,
+        pairTierCap: pairTierCap,
         restrictToTopPlayers: restrictToTopPlayers,
         collapsedSectionsByPlatform: { fd: collapsedSectionsByPlatform.fd, dk: collapsedSectionsByPlatform.dk },
         projSource: projSource,
@@ -5894,7 +5911,7 @@
       if (state.sgBuild) sgBuild = Object.assign(sgBuild, state.sgBuild);
       if (Array.isArray(state.stackQueue)) stackQueue = state.stackQueue;
       if (state.stackRbMin != null) stackRbMin = state.stackRbMin;
-      if (state.pairMaxExp != null) pairMaxExp = state.pairMaxExp;
+      if (state.pairTierCap) pairTierCap = Object.assign(pairTierCap, state.pairTierCap);
       if (state.mvpPositionFilter){
         mvpPositionFilter = state.mvpPositionFilter;
         // Note: applyMvpPositionFilter() + syncing the <select> happens at

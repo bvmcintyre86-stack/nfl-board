@@ -8323,7 +8323,42 @@
     });
     if (!ok || list.length < 20) return;
     var pr = ownPredict(m.fit, list);
+    newsChalkAdjust(list, ref, pr);
     ref.forEach(function(p, i){ p.projOwn = Math.round(pr[i] * 10) / 10; });
+  }
+
+  // ── "News chalk" ──
+  // Cheap players whose market projection jumps far above their price AND their own season average are almost
+  // always a role change (the starter is out). The field piles in - 9 such RBs in your Fade history were 34-86%
+  // owned (avg 52%) - but the model can't learn it: the rebuilt history's projections came from past games and
+  // never saw the role change. So: flag them and raise Proj Own to a floor that grows with the value, then take
+  // the extra out of the other players at that position so the position's total stays the same.
+  var NEWS_CHALK = { QB: { maxSal: 6500, minVal: 2.6 }, RB: { maxSal: 5500, minVal: 2.1 }, WR: { maxSal: 5500, minVal: 2.1 }, TE: { maxSal: 5000, minVal: 2.0 } };
+  function newsChalkAdjust(list, ref, pr){
+    ref.forEach(function(p){ p.newsChalk = null; });
+    var byPos = {};
+    list.forEach(function(x, i){ (byPos[x.position] = byPos[x.position] || []).push(i); });
+    Object.keys(byPos).forEach(function(pos){
+      var rule = NEWS_CHALK[pos]; if (!rule) return;
+      var idx = byPos[pos];
+      var val = function(i){ return list[i].proj / (list[i].salary / 1000); };
+      var top3 = idx.slice().sort(function(a, b){ return val(b) - val(a); }).slice(0, 3);
+      var flagged = [];
+      top3.forEach(function(i){
+        var p = ref[i], v = val(i), proj = list[i].proj, avg = p.fppg > 0 ? p.fppg : 0;
+        if (list[i].salary > rule.maxSal || v < rule.minVal) return;
+        if (avg > 0 && !(proj >= Math.max(1.5 * avg, avg + 4))) return;     // must be well above what he usually scores
+        var floor = Math.min(60, 35 + 25 * (v - rule.minVal) / 0.6);
+        if (pr[i] >= floor) return;
+        p.newsChalk = { val: v, avg: avg, model: pr[i], floor: floor };
+        flagged.push({ i: i, add: floor - pr[i] }); pr[i] = floor;
+      });
+      if (!flagged.length) return;
+      var add = flagged.reduce(function(a, f){ return a + f.add; }, 0);
+      var rest = idx.filter(function(i){ return !flagged.some(function(f){ return f.i === i; }); });
+      var restTot = rest.reduce(function(a, i){ return a + pr[i]; }, 0);
+      if (restTot > add) rest.forEach(function(i){ pr[i] *= (restTot - add) / restTot; });
+    });
   }
 
   // ── Inactive ("Out") players ──
@@ -8546,7 +8581,8 @@
             })()+
           '</div>'+
         '</td>'+
-        '<td class="num" style="'+(p.projOwn != null && p.projOwn >= 30 ? 'color:var(--gold);font-weight:700;' : (p.projOwn == null ? 'color:var(--muted);' : ''))+'">'+(p.projOwn != null ? p.projOwn.toFixed(1)+'%' : '—')+(p.projMvpOwn != null ? '<div style="font-size:10px;color:var(--muted);font-weight:400;" title="Projected MVP ownership">MVP '+p.projMvpOwn.toFixed(1)+'%</div>' : '')+'</td>'+
+        '<td class="num" style="'+(p.projOwn != null && p.projOwn >= 30 ? 'color:var(--gold);font-weight:700;' : (p.projOwn == null ? 'color:var(--muted);' : ''))+'">'+(p.projOwn != null ? p.projOwn.toFixed(1)+'%' : '—')+(p.projMvpOwn != null ? '<div style="font-size:10px;color:var(--muted);font-weight:400;" title="Projected MVP ownership">MVP '+p.projMvpOwn.toFixed(1)+'%</div>' : '')+
+          (p.newsChalk ? '<div style="font-size:10px;font-weight:700;color:var(--gold);" title="News chalk: projected ' + (p.newsChalk.val).toFixed(2) + 'x his salary' + (p.newsChalk.avg ? ', well above his ' + p.newsChalk.avg.toFixed(1) + ' FD average' : '') + ' - usually a role change the field will pile into. The model alone said ' + p.newsChalk.model.toFixed(1) + '%; raised to ' + p.newsChalk.floor.toFixed(0) + '%. In your Fade history, cheap RBs like this were 34-86% owned.">&#9888; News chalk</div>' : '')+'</td>'+
         '<td><div style="display:flex;align-items:center;justify-content:center;gap:3px;"><input type="number" step="0.1" min="0" max="100" class="row-result-input" data-own-id="'+p.id+'" value="'+(p.ownership!=null?p.ownership:'')+'" style="width:60px;text-align:center;" placeholder="—"><span>%</span></div></td>'+
         '<td class="mvp-own-cell"><div style="display:flex;align-items:center;justify-content:center;gap:3px;"><input type="number" step="0.1" min="0" max="100" class="row-result-input" data-mvp-own-id="'+p.id+'" value="'+(p.mvpOwnership!=null?p.mvpOwnership:'')+'" style="width:60px;text-align:center;" placeholder="—"><span>%</span></div></td>'+
         '<td><button class="tp-add-btn'+(topPlayers[p.id]?' in-tp':'')+'" data-tp-id="'+p.id+'">'+(topPlayers[p.id]?'★ Starred':'☆ Star')+'</button></td>'+

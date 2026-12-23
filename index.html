@@ -4980,12 +4980,21 @@
     var order = empty.map(function(_, i){ return i; }).sort(function(a, b){ return lists[a].length - lists[b].length; });
     var maxP = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, ctx.proj(p)); }, 0); });
     var minS = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.min(m, p.salary); }, Infinity); });
-    var sufP = [], sufS = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; }
-    var best = -1, bestSal = 0, taken = {}, nodes = 0;
+    var maxS = order.map(function(i){ return lists[i].reduce(function(m, p){ return Math.max(m, p.salary); }, 0); });
+    var sufP = [], sufS = [], sufMax = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; sufMax[k] = k === order.length ? 0 : sufMax[k + 1] + maxS[k]; }
+    // Same salary rule as the pairing builder: at most $400 left (never under $59,600), $300 or less preferred.
+    var minFill = budget - PAIR_MAX_LEFT, prefFill = budget - PAIR_PREF_LEFT;
+    var best = -1, bestPts = 0, bestSal = 0, taken = {}, nodes = 0;
     (function dfs(k, pts, sal){
-      if (++nodes > 60000) return;
-      if (k === order.length){ if (pts > best){ best = pts; bestSal = sal; } return; }
+      if (++nodes > 80000) return;
+      if (k === order.length){
+        if (sal < minFill) return;
+        var sc = pts - (sal < prefFill ? 1.5 : 0);
+        if (sc > best){ best = sc; bestPts = pts; bestSal = sal; }
+        return;
+      }
       if (pts + sufP[k] <= best) return;
+      if (sal + sufMax[k] < minFill) return;
       var l = lists[order[k]];
       for (var i = 0; i < l.length; i++){
         var p = l[i]; if (taken[p.id]) continue;
@@ -4993,7 +5002,7 @@
         taken[p.id] = 1; dfs(k + 1, pts + ctx.proj(p), sal + p.salary); taken[p.id] = 0;
       }
     })(0, 0, 0);
-    return best < 0 ? null : { pts: best, left: budget - bestSal };
+    return best < 0 ? null : { pts: bestPts, left: budget - bestSal };
   }
   function stackFillContext(){
     var tp = Object.values(topPlayers || {});
@@ -5008,7 +5017,8 @@
           var all = base.filter(function(p){ return elig.indexOf(p.position) !== -1; });
           var top = all.slice().sort(function(a, b){ return proj(b) - proj(a); }).slice(0, 10);
           var cheap = all.slice().sort(function(a, b){ return a.salary - b.salary; }).slice(0, 4);
-          var seen = {}; cache[k] = top.concat(cheap).filter(function(p){ if (seen[p.id]) return false; seen[p.id] = 1; return true; })
+          var pricey = all.slice().sort(function(a, b){ return b.salary - a.salary; }).slice(0, 4);
+          var seen = {}; cache[k] = top.concat(cheap, pricey).filter(function(p){ if (seen[p.id]) return false; seen[p.id] = 1; return true; })
                                       .sort(function(a, b){ return proj(b) - proj(a); });
         }
         return cache[k];
@@ -5320,7 +5330,7 @@
           '<table style="width:100%;font-size:12px;"><thead><tr>' + th('qb', 'QB + 2', 'Sorts by name', true, comboSort, C) + th('bb', 'Bring-back', 'Sorts by name', true, comboSort, C) +
           th('pts', 'Stack proj', 'The 4 players\' projection', false, comboSort, C) + th('sal', 'Salary', '', false, comboSort, C) +
           th('full', 'Best lineup', 'Projection of the best full lineup that can be built around this combo with your pool (Top Players only if that restriction is on). The 10 shown are the 10 best by this; combos that can\'t make a legal lineup are hidden.', false, comboSort, C) +
-          th('left', 'Left', 'Salary left over in that best lineup', false, comboSort, C) + th('own', 'Avg own', 'Average Proj Own of the 4 players', false, comboSort, C) + '<th></th></tr></thead><tbody>' +
+          th('left', 'Left', 'Salary left over in that best lineup - never more than $400 (at least $59,600 spent), $300 or less preferred', false, comboSort, C) + th('own', 'Avg own', 'Average Proj Own of the 4 players', false, comboSort, C) + '<th></th></tr></thead><tbody>' +
           combos.map(function(c, ci){
             var nm = function(p){ return stackShortName(p) + (p.position === 'RB' ? ' <span class="sub" style="font-size:10px;">RB</span>' : ''); };
             return '<tr><td style="text-align:left;">' + nm(c.list[0]) + ' + ' + nm(c.list[1]) + ', ' + nm(c.list[2]) + '</td>' +

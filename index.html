@@ -588,14 +588,7 @@
     <details class="src-panel" id="dataSourcesPanel" open>
       <summary>
         Data sources
-        <label class="src-row-label" id="projSourceLabel" style="margin-left:auto;">Projection source</label>
-        <select id="projSourceSel" style="font-size:12px;" title="Market = average of Unabated (sportsbooks) and the Prediction value (Kalshi+Polymarket averaged, counted once) for each player. Blend = 50/50 with FanDuel's own fppg.">
-          <option value="fppg">FanDuel fppg</option>
-          <option value="market">Market (Unabated + Prediction avg)</option>
-          <option value="blend">Blend (fppg + Market avg, 50/50)</option>
-          <option value="model">Model (Slate IQ game-log projection)</option>
-        </select>
-        <span class="src-panel-meta" id="dataSourcesMeta"></span>
+        <span class="src-panel-meta" id="dataSourcesMeta" style="margin-left:auto;"></span>
       </summary>
 
       <div class="src-row-pair">
@@ -716,7 +709,16 @@
         <h2><span class="section-toggle" data-toggle-section="lineupsSection">&#9660;</span> Your lineups</h2>
         <div class="sub" id="luSub">Build up to 300 lineups. Click a card below to edit it.</div>
       </div>
-      <button id="exportCsvBtn" style="flex-shrink:0;">⬇ Export week to CSV</button>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <label class="sub" id="projSourceLabel" for="projSourceSel" style="font-size:12px;" title="The projection Slate IQ builds with: the optimizer and lineup projections, the Game stacks board (combos, pairings, builds), the Sim's starting projections and the Game environment matchup notes. The player table's Mkt / Pred / Model / FD columns don't change.">Projection source</label>
+        <select id="projSourceSel" style="font-size:12px;" title="Market = average of Unabated (sportsbooks) and the Prediction value (Kalshi+Polymarket averaged, counted once) for each player. Blend = 50/50 with FanDuel's own fppg. Also drives the Game stacks board and the Sim (re-run the sim after changing it).">
+          <option value="fppg">FanDuel fppg</option>
+          <option value="market">Market (Unabated + Prediction avg)</option>
+          <option value="blend">Blend (fppg + Market avg, 50/50)</option>
+          <option value="model">Model (Slate IQ game-log projection)</option>
+        </select>
+        <button id="exportCsvBtn" style="flex-shrink:0;">⬇ Export week to CSV</button>
+      </div>
     </div>
 
     <div class="lineup-bar">
@@ -2702,14 +2704,6 @@
     syncMeta();
   })();
 
-  // Projection source now lives inside the "Data sources" <summary> row (so
-  // it's visible whether that panel is expanded or collapsed) - without
-  // this, clicking it would also toggle the details panel open/closed,
-  // since browsers treat the whole <summary> as a click target.
-  ['projSourceLabel','projSourceSel'].forEach(function(id){
-    var el = document.getElementById(id);
-    if (el) ['click','mousedown'].forEach(function(evt){ el.addEventListener(evt, function(e){ e.stopPropagation(); }); });
-  });
 
   // Console debug helper (type debugPolymarketPlayer('pittman') in the
   // browser console after a Polymarket load) - shows EVERY raw market
@@ -4934,10 +4928,10 @@
   var stackShown = {};            // game key -> combos as displayed (buttons point into this)
   var stackRbMin = 11;
   var pairOpen = {};               // queued combo index -> pairings expanded            // RBs projected at least this many points can be part of a combo (0 = no RBs)             // game key -> combos row expanded
+  // The Game stacks board uses the same projection as everything else (the Projection source in Your lineups).
   function stackProj(p){
-    var c = combinedMarketProjection(p); if (c && c.fp > 0) return c.fp;
-    var m = modelProjection(p); if (m && m.fp > 0) return m.fp;
-    return p.fppg || 0;
+    var v = 0; try { v = effectiveFppg(p) || 0; } catch(e){}
+    return v;
   }
   function stackShootout(list){
     var key = list.map(function(g){ return g.away + g.home + g.total; }).join('|');
@@ -10316,7 +10310,9 @@
   });
   document.getElementById('projSourceSel').addEventListener('change', function(){
     projSource = this.value;
-    renderTable();
+    stackShootCache.key = null;
+    renderTable();            // also redraws the Game stacks board
+    try { refreshLineupUI(); } catch(e){}
     saveState();
   });
   document.getElementById('debugPlayerBtn').addEventListener('click', function(){

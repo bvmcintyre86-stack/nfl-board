@@ -4996,11 +4996,13 @@
     var sufP = [], sufS = [], sufMax = []; for (var k = order.length; k >= 0; k--){ sufP[k] = k === order.length ? 0 : sufP[k + 1] + maxP[k]; sufS[k] = k === order.length ? 0 : sufS[k + 1] + minS[k]; sufMax[k] = k === order.length ? 0 : sufMax[k + 1] + maxS[k]; }
     // Same salary rule as the pairing builder: at most $400 left (never under $59,600), $300 or less preferred.
     var minFill = budget - PAIR_MAX_LEFT, prefFill = budget - PAIR_PREF_LEFT;
-    var best = -1, bestPts = 0, bestSal = 0, taken = {}, nodes = 0;
+    var best = -1, bestPts = 0, bestSal = 0, taken = {}, nodes = 0, chosen = [];
+    var fixedPl = activeSLOT_DEFS.filter(function(sd){ return lu[sd.key]; }).map(function(sd){ return lu[sd.key]; });
     (function dfs(k, pts, sal){
       if (++nodes > 80000) return;
       if (k === order.length){
         if (sal < minFill) return;
+        if (teamCountOver(fixedPl.concat(chosen.slice(0, order.length)))) return;   // FanDuel: max 4 per team
         var sc = pts - (sal < prefFill ? 1.5 : 0);
         if (sc > best){ best = sc; bestPts = pts; bestSal = sal; }
         return;
@@ -5011,7 +5013,7 @@
       for (var i = 0; i < l.length; i++){
         var p = l[i]; if (taken[p.id]) continue;
         if (sal + p.salary + sufS[k + 1] > budget) continue;
-        taken[p.id] = 1; dfs(k + 1, pts + ctx.proj(p), sal + p.salary); taken[p.id] = 0;
+        taken[p.id] = 1; chosen[k] = p; dfs(k + 1, pts + ctx.proj(p), sal + p.salary); taken[p.id] = 0;
       }
     })(0, 0, 0);
     return best < 0 ? null : { pts: bestPts, left: budget - bestSal };
@@ -5165,6 +5167,7 @@
           if (stackTeams[dfn.team] || pick.some(function(p){ return p !== dfn && p.team === faces; })) return;
         }
         if (baseCheap + pick.filter(cheapLow).length > 1) return;
+        if (teamCountOver(list.concat(pick))) return;                         // FanDuel: max 4 per team
         if (sal < minFill) return;
         if (sal < prefFill) pts -= 1.5;
         var key = pick.map(function(p){ return p.id; }).sort().join(',');      // RB2/FLEX swaps are the same lineup
@@ -7032,7 +7035,24 @@
       return false;
     });
   }
-  function badPair(cand, ignoreKey){ return defClash(cand, ignoreKey) || dupClash(cand, ignoreKey) || scriptClash(cand, ignoreKey); }
+  // FanDuel rule (Main / Short Slate): at most 4 players from one team in a lineup, defense included.
+  var FD_MAX_PER_TEAM = 4;
+  function teamCapClash(cand, ignoreKey){
+    if (slateMode === 'sg' || !cand.team) return false;
+    var n = 0;
+    activeSLOT_DEFS.forEach(function(s){ var q = lineup[s.key]; if (q && s.key !== ignoreKey && q.id !== cand.id && q.team === cand.team) n++; });
+    return n >= FD_MAX_PER_TEAM;
+  }
+  function overTeamCap(lu){
+    if (slateMode === 'sg') return null;
+    var c = {}; activeSLOT_DEFS.forEach(function(s){ var q = lu[s.key]; if (q && q.team) c[q.team] = (c[q.team] || 0) + 1; });
+    return Object.keys(c).filter(function(t){ return c[t] > FD_MAX_PER_TEAM; })[0] || null;
+  }
+  function teamCountOver(arr){
+    if (slateMode === 'sg') return false;
+    var c = {}; return arr.some(function(q){ if (!q || !q.team) return false; c[q.team] = (c[q.team] || 0) + 1; return c[q.team] > FD_MAX_PER_TEAM; });
+  }
+  function badPair(cand, ignoreKey){ return teamCapClash(cand, ignoreKey) || defClash(cand, ignoreKey) || dupClash(cand, ignoreKey) || scriptClash(cand, ignoreKey); }
 
   // Shared by bring-back (below) and Stack Suggestions - the tags that
   // represent a genuinely favorable game script worth correlating around.
@@ -7844,6 +7864,8 @@
         });
       }
       if (!candidates.length){ unfilled.push(slot.label); return; }
+      candidates = candidates.filter(function(p){ return !teamCapClash(p, slot.key); });   // hard FanDuel rule
+      if (!candidates.length){ unfilled.push(slot.label); return; }
       var noClash = candidates.filter(function(p){ return !badPair(p, slot.key); });
       if (noClash.length) candidates = noClash;
       var cheapest = candidates.reduce(function(m,p){ return p.salary<m.salary?p:m; }, candidates[0]);
@@ -8103,7 +8125,7 @@
     var stoppedEarly = false;
     var stoppedReason = '';
     for (var i = 0; i < n; i++){
-      var attempt = 0, sig, overCap, incomplete, noBB, underFloor;
+      var attempt = 0, sig, overCap, incomplete, noBB, underFloor, teamOver;
       if (templates) template = templates[i];
       do {
         // Jitter scores a little each attempt, and more on every retry. Without
@@ -8122,6 +8144,7 @@
         overCap = salaryUsed() > salaryCap;
         // Every Main / Short Slate lineup must spend at least $400 under the cap or closer ($59,600 of $60,000).
         underFloor = slateMode !== 'sg' && salaryUsed() < salaryCap - 400;
+        teamOver = overTeamCap(lineup);
         var incomplete = restrictToTopPlayers && activeSLOT_DEFS.some(function(s){ return !lineup[s.key]; });
         // Bring-back checked = every lineup must have one (a WR/TE/receiving RB from the QB's
         // opponent, and from Top Players when that restriction is on).
@@ -8139,22 +8162,23 @@
         // doesn't undo anything, so this is the actual point where an
         // invalid/incomplete lineup would otherwise slip into the batch
         // unnoticed.
-        if ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor) && attempt <= 15){
+        if ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor || teamOver) && attempt <= 15){
           activeSLOT_DEFS.forEach(function(s){
             var p = lineup[s.key];
             var wasLocked = !!template[s.key];
             if (p && !wasLocked) exposureCount[p.id] = (exposureCount[p.id] || 0) + 25;
           });
         }
-      } while ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor) && attempt <= 15);
+      } while ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor || teamOver) && attempt <= 15);
 
-      if (seenSignatures[sig] || overCap || incomplete || noBB || underFloor){
+      if (seenSignatures[sig] || overCap || incomplete || noBB || underFloor || teamOver){
         // Couldn't find a genuinely unique, cap-legal, fully-complete lineup
         // after 15 retries. Stop here rather than pad the batch out with an
         // invalid or incomplete one.
         stoppedEarly = true;
         stoppedReason = noBB ? 'had no bring-back WR' + (lineup.QB && lineup.QB.oppTeam ? ' (' + lineup.QB.oppTeam + ')' : '') + (restrictToTopPlayers ? ' in your Top Players' : ' available')
           : overCap ? 'stayed over the salary cap'
+          : teamOver ? 'kept putting more than ' + FD_MAX_PER_TEAM + ' ' + teamOver + ' players in one lineup (FanDuel\'s limit)'
           : underFloor ? 'couldn\'t spend at least ' + money(salaryCap - 400) + (restrictToTopPlayers ? ' with only your Top Players (star some pricier plays or turn off Only use Top Players)' : '')
           : incomplete ? 'couldn\'t fill every slot from Top Players alone'
           : 'kept duplicating an existing lineup';

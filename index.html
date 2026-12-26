@@ -7883,12 +7883,20 @@
       }
     }
 
+    // Phases 3-4 run on your Top Players first. If they can't reach the salary floor that way (common on short
+    // slates with a tight list) and "Only use Top Players" is off, they run once more with the whole pool.
+    var salaryFloor = salaryCap - 300, floorOutside = [];
+    for (var floorPass = 0; floorPass < 2; floorPass++){
+    if (floorPass === 1){
+      if (salaryUsed() >= salaryFloor || restrictToTopPlayers || !tpList.length) break;
+      var inTp = {}; tpList.forEach(function(p){ inTp[p.id] = 1; });
+      candidatePool = players.filter(function(p){ return !isOut(p) && p.salary > 0; });
+    }
     // Phase 3: salary floor enforcement. The quality-upgrade pass above can
     // leave cap space unused if a cheaper player scores nearly as well - but
     // you want 99%+ cap utilization every time. Swap toward pricier eligible
     // options (biggest salary jump first, without busting the cap) until we're
     // in the target range. Slots reserved in Phase 0 stay team-constrained.
-    var salaryFloor = salaryCap - 300;
     var floorGuard = 0;
     while (salaryUsed() < salaryFloor && floorGuard < 300){
       floorGuard++;
@@ -8006,14 +8014,17 @@
         bestRep.changes.forEach(function(c){ lineup[c.slot.key] = c.p; });
       }
     }
+    if (floorPass === 1) activeSLOT_DEFS.forEach(function(s){ var q = lineup[s.key]; if (q && emptySlots.indexOf(s) !== -1 && !inTp[q.id]) floorOutside.push(q.name); });
+    }
 
     var msgParts = [];
+    if (floorOutside.length) msgParts.push('Added ' + floorOutside.join(', ') + ' from outside your Top Players to reach the salary floor.');
     if (autoQbNote) msgParts.push(autoQbNote);
     if (stackNote) msgParts.push(stackNote);
     if (secNote) msgParts.push(secNote);
     if (unfilled.length) msgParts.push('Could not fill: ' + unfilled.join(', '));
     if (salaryUsed() < salaryFloor){
-      msgParts.push('Could not reach the ' + money(salaryFloor) + ' salary floor - no higher-priced eligible replacements available.');
+      msgParts.push('Could not reach the ' + money(salaryFloor) + ' salary floor - no higher-priced eligible replacements' + (restrictToTopPlayers ? ' in your Top Players (star some pricier plays, or turn off Only use Top Players).' : ' available.'));
     }
     setMsg(msgParts.join(' '));
     refreshLineupUI();
@@ -8074,7 +8085,7 @@
     var stoppedEarly = false;
     var stoppedReason = '';
     for (var i = 0; i < n; i++){
-      var attempt = 0, sig, overCap, incomplete, noBB;
+      var attempt = 0, sig, overCap, incomplete, noBB, underFloor;
       if (templates) template = templates[i];
       do {
         // Jitter scores a little each attempt, and more on every retry. Without
@@ -8091,6 +8102,8 @@
         optimizeRemaining(); // only touches the still-empty slots
         sig = lineupSignature(lineup);
         overCap = salaryUsed() > salaryCap;
+        // Every Main / Short Slate lineup must spend at least $400 under the cap or closer ($59,600 of $60,000).
+        underFloor = slateMode !== 'sg' && salaryUsed() < salaryCap - 400;
         var incomplete = restrictToTopPlayers && activeSLOT_DEFS.some(function(s){ return !lineup[s.key]; });
         // Bring-back checked = every lineup must have one (a WR/TE/receiving RB from the QB's
         // opponent, and from Top Players when that restriction is on).
@@ -8108,22 +8121,23 @@
         // doesn't undo anything, so this is the actual point where an
         // invalid/incomplete lineup would otherwise slip into the batch
         // unnoticed.
-        if ((seenSignatures[sig] || overCap || incomplete || noBB) && attempt <= 15){
+        if ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor) && attempt <= 15){
           activeSLOT_DEFS.forEach(function(s){
             var p = lineup[s.key];
             var wasLocked = !!template[s.key];
             if (p && !wasLocked) exposureCount[p.id] = (exposureCount[p.id] || 0) + 25;
           });
         }
-      } while ((seenSignatures[sig] || overCap || incomplete || noBB) && attempt <= 15);
+      } while ((seenSignatures[sig] || overCap || incomplete || noBB || underFloor) && attempt <= 15);
 
-      if (seenSignatures[sig] || overCap || incomplete || noBB){
+      if (seenSignatures[sig] || overCap || incomplete || noBB || underFloor){
         // Couldn't find a genuinely unique, cap-legal, fully-complete lineup
         // after 15 retries. Stop here rather than pad the batch out with an
         // invalid or incomplete one.
         stoppedEarly = true;
         stoppedReason = noBB ? 'had no bring-back WR' + (lineup.QB && lineup.QB.oppTeam ? ' (' + lineup.QB.oppTeam + ')' : '') + (restrictToTopPlayers ? ' in your Top Players' : ' available')
           : overCap ? 'stayed over the salary cap'
+          : underFloor ? 'couldn\'t spend at least ' + money(salaryCap - 400) + (restrictToTopPlayers ? ' with only your Top Players (star some pricier plays or turn off Only use Top Players)' : '')
           : incomplete ? 'couldn\'t fill every slot from Top Players alone'
           : 'kept duplicating an existing lineup';
         break;

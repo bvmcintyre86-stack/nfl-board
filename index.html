@@ -7576,6 +7576,71 @@
     refreshLineupUI();
   }
 
+  // Exhaustive (bounded) search over the open slots for the best-scoring lineup that obeys every lineup rule
+  // (badPair), each slot's stack constraints, and spends between hardMin and the cap (under prefMin costs a little).
+  // Changes the lineup only if it finds one; returns true/false.
+  var _bulkSeenSigs = null;   // set during a bulk build so the exact search skips lineups already in the batch
+  function _luSig(){ return activeSLOT_DEFS.map(function(s){ return lineup[s.key] ? lineup[s.key].id : ''; }).sort().join(','); }
+  function exactFloorFill(slots, poolArr, c, hardMin, prefMin){
+    var fixedIds = {}, fixedSal = 0;
+    activeSLOT_DEFS.forEach(function(s){ if (lineup[s.key] && slots.indexOf(s) === -1){ fixedIds[lineup[s.key].id] = 1; fixedSal += slotSalary(s, lineup[s.key]); } });
+    var saved = slots.map(function(s){ return lineup[s.key]; });
+    var scoreOf = function(slot, p){ return playerScore(p) + (c.role[slot.key] === 'stack' ? stackPositionBonus(p) : 0); };
+    var lists = slots.map(function(slot){
+      var reqTeam = c.team[slot.key];
+      var l = poolArr.filter(function(p){
+        if (fixedIds[p.id] || !(p.salary > 0) || isOut(p)) return false;
+        if (slot.eligible.indexOf(p.position) === -1) return false;
+        if (reqTeam && p.team !== reqTeam) return false;
+        if (c.exclude[slot.key] && p.team === c.exclude[slot.key]) return false;
+        if (c.posLock[slot.key] && p.position !== c.posLock[slot.key]) return false;
+        if (c.stackRB[slot.key] && !isStackCatcher(p)) return false;
+        if (c.posAllowed[slot.key] && c.posAllowed[slot.key].indexOf(p.position) === -1) return false;
+        if (c.goodScript[slot.key] && !GOOD_SCRIPT_TAGS[p.tag]) return false;
+        return true;
+      }).map(function(p){ return { p: p, sc: scoreOf(slot, p), sal: slotSalary(slot, p) }; });
+      l.sort(function(x, y){ return y.sc - x.sc; });
+      return l.slice(0, 40);
+    });
+    if (lists.some(function(l){ return !l.length; })) return false;
+    var order = slots.map(function(_, i){ return i; }).sort(function(a, b){ return lists[a].length - lists[b].length; });
+    var n = order.length, sufSc = [], sufMin = [], sufMax = [];
+    for (var k = n; k >= 0; k--){
+      if (k === n){ sufSc[k] = 0; sufMin[k] = 0; sufMax[k] = 0; continue; }
+      var l = lists[order[k]];
+      sufSc[k] = sufSc[k + 1] + l[0].sc;
+      sufMin[k] = sufMin[k + 1] + l.reduce(function(m, x){ return Math.min(m, x.sal); }, Infinity);
+      sufMax[k] = sufMax[k + 1] + l.reduce(function(m, x){ return Math.max(m, x.sal); }, 0);
+    }
+    slots.forEach(function(s){ lineup[s.key] = null; });
+    var best = null, bestSc = -Infinity, cur = [], taken = {}, nodes = 0;
+    (function dfs(k, sc, sal){
+      if (++nodes > 300000) return;
+      if (k === n){
+        if (sal < hardMin) return;
+        if (_bulkSeenSigs && _bulkSeenSigs[_luSig()]) return;
+        var adj = sc - (sal < prefMin ? 1.5 : 0);
+        if (adj > bestSc){ bestSc = adj; best = cur.slice(); }
+        return;
+      }
+      if (sc + sufSc[k] <= bestSc) return;
+      if (sal + sufMax[k] < hardMin) return;
+      var slot = slots[order[k]], l = lists[order[k]];
+      for (var i = 0; i < l.length; i++){
+        var x = l[i];
+        if (taken[x.p.id]) continue;
+        if (sal + x.sal + sufMin[k + 1] > salaryCap) continue;
+        if (badPair(x.p, slot.key)) continue;
+        lineup[slot.key] = x.p; taken[x.p.id] = 1; cur[k] = x.p;
+        dfs(k + 1, sc + x.sc, sal + x.sal);
+        lineup[slot.key] = null; taken[x.p.id] = 0;
+      }
+    })(0, 0, fixedSal);
+    if (!best){ slots.forEach(function(s, i){ lineup[s.key] = saved[i]; }); return false; }
+    order.forEach(function(idx, k){ lineup[slots[idx].key] = best[k]; });
+    return true;
+  }
+
   function optimizeRemaining(){
     var emptySlots = activeSLOT_DEFS.filter(function(s){return !lineup[s.key];});
     // Use Top Players as the candidate pool if any are starred, otherwise use full player pool
@@ -8057,14 +8122,29 @@
     if (floorPass === 1) activeSLOT_DEFS.forEach(function(s){ var q = lineup[s.key]; if (q && emptySlots.indexOf(s) !== -1 && !inTp[q.id]) floorOutside.push(q.name); });
     }
 
+    // Phase 5: exact rebuild. Phases 3-4 only swap one or two players at a time, so with the lineup rules on
+    // (no two RBs from one team, defense not facing your players, max 4 per team...) they can get stuck under the
+    // floor - especially on a short slate where few teams means many rule clashes. Here the open slots are searched
+    // as a whole for the best-scoring lineup that follows every rule and spends at least $59,600.
+    if (slateMode !== 'sg' && (salaryUsed() < salaryFloor || (_bulkSeenSigs && _bulkSeenSigs[_luSig()]))){
+      var exactRes = exactFloorFill(emptySlots, candidatePool, {
+        team: slotTeamConstraint, exclude: slotExcludeTeam, posLock: slotPositionLock, stackRB: slotStackRB,
+        posAllowed: slotPosAllowed, goodScript: slotRequireGoodScript, role: slotStackRole
+      }, salaryCap - 400, salaryFloor);
+      if (exactRes && tpList.length && !restrictToTopPlayers){
+        var inTp5 = {}; tpList.forEach(function(p){ inTp5[p.id] = 1; });
+        emptySlots.forEach(function(s){ var q = lineup[s.key]; if (q && !inTp5[q.id] && floorOutside.indexOf(q.name) === -1) floorOutside.push(q.name); });
+      }
+    }
+
     var msgParts = [];
     if (floorOutside.length) msgParts.push('Added ' + floorOutside.join(', ') + ' from outside your Top Players to reach the salary floor.');
     if (autoQbNote) msgParts.push(autoQbNote);
     if (stackNote) msgParts.push(stackNote);
     if (secNote) msgParts.push(secNote);
     if (unfilled.length) msgParts.push('Could not fill: ' + unfilled.join(', '));
-    if (salaryUsed() < salaryFloor){
-      msgParts.push('Could not reach the ' + money(salaryFloor) + ' salary floor - no higher-priced eligible replacements' + (restrictToTopPlayers ? ' in your Top Players (star some pricier plays, or turn off Only use Top Players).' : ' available.'));
+    if (salaryUsed() < salaryCap - 400){
+      msgParts.push('Could not reach the ' + money(salaryCap - 400) + ' salary floor - no higher-priced eligible replacements' + (restrictToTopPlayers ? ' in your Top Players (star some pricier plays, or turn off Only use Top Players).' : ' available.'));
     }
     setMsg(msgParts.join(' '));
     refreshLineupUI();
@@ -8117,6 +8197,7 @@
     // This catches that directly and forces a retry rather than silently
     // accepting a duplicate.
     var seenSignatures = {};
+    _bulkSeenSigs = seenSignatures;
     function lineupSignature(lu){
       return activeSLOT_DEFS.map(function(s){ return lu[s.key] ? lu[s.key].id : ''; }).sort().join(',');
     }
@@ -8179,7 +8260,8 @@
         stoppedReason = noBB ? 'had no bring-back WR' + (lineup.QB && lineup.QB.oppTeam ? ' (' + lineup.QB.oppTeam + ')' : '') + (restrictToTopPlayers ? ' in your Top Players' : ' available')
           : overCap ? 'stayed over the salary cap'
           : teamOver ? 'kept putting more than ' + FD_MAX_PER_TEAM + ' ' + teamOver + ' players in one lineup (FanDuel\'s limit)'
-          : underFloor ? 'couldn\'t spend at least ' + money(salaryCap - 400) + (restrictToTopPlayers ? ' with only your Top Players (star some pricier plays or turn off Only use Top Players)' : '')
+          : underFloor ? 'couldn\'t spend at least ' + money(salaryCap - 400) + (restrictToTopPlayers ? ' with only your Top Players (star some pricier plays or turn off Only use Top Players)'
+              : ' without breaking one of your lineup rules (on a short slate, "No two RBs from one team", the underdog RB rule and "Never roster a DEF against my own players" leave very few legal lineups - unchecking one opens up more)')
           : incomplete ? 'couldn\'t fill every slot from Top Players alone'
           : 'kept duplicating an existing lineup';
         break;
@@ -8217,6 +8299,7 @@
           (restrictToTopPlayers ? ' in Top Players - add one, or untick "Only use Top Players"' : ' in the pool') + ').';
       }
     }
+    _bulkSeenSigs = null;
     var msg;
     if (stoppedEarly){
       msg = 'Generated ' + newLineups.length + ' of the ' + n + ' requested lineup' + (n>1?'s':'') +

@@ -477,6 +477,7 @@
   .mode-btn.active{background:var(--primary,#1a73e8);color:#fff;}
   .mode-btn:first-child{border-right:1px solid var(--line);}
   .mode-btn:nth-child(2):not(:last-child){border-right:1px solid var(--line);}
+  .lc-own{font-size:11px;color:var(--muted, #888);white-space:nowrap;margin:0 6px;}
 </style>
 </head>
 <body>
@@ -6482,6 +6483,19 @@
       }
 
       var cc = computed[idx];
+      // Total projected ownership (sum of Proj Own for every player) - a quick read on how chalky or contrarian this lineup is.
+      var ownHtml = '';
+      var ownVals = slotDefs.map(function(s){
+        var q = lu[s.key]; if (!q) return null;
+        var cur = players.find(function(x){ return x.id === q.id; }) || q;   // use the latest Proj Own, not the copy saved with the lineup
+        return (cur.projOwn != null && !isNaN(cur.projOwn)) ? +cur.projOwn : null;
+      }).filter(function(v){ return v != null; });
+      if (ownVals.length){
+        var ownTot = ownVals.reduce(function(a, v){ return a + v; }, 0);
+        var lowN = ownVals.filter(function(v){ return v < 5; }).length;
+        ownHtml = '<span class="lc-own" title="Total projected ownership: the sum of Proj Own for ' + ownVals.length + ' of ' + slotDefs.length + ' players. Lower = more contrarian. ' +
+          lowN + ' player' + (lowN === 1 ? '' : 's') + ' projected under 5%.">Own ' + ownTot.toFixed(0) + '%' + (lowN ? ' &middot; ' + lowN + '&lt;5%' : '') + '</span>';
+      }
       var scoreHtml = '<span class="lc-proj">'+(cc.actualMatched > 0 ? cc.totalActual.toFixed(1) : totalProj.toFixed(1))+'</span>';
 
       var actualLineHtml = '';
@@ -6494,6 +6508,7 @@
       return '<div class="lc-card'+(isActive?' lc-active':'')+(isBest?' lc-best':'')+'" data-lc-card="'+idx+'">'+
         '<div class="lc-card-hdr"><span class="lc-idx">Lineup '+(idx+1)+(isActive?' (editing)':'')+(isBest?'<span class="lc-best-badge">&#9733; Best</span>':'')+warnHtml+'</span>'+
         '<span class="lc-salary">'+money(totalSalary)+'</span>'+
+        ownHtml+
         scoreHtml+'</div>'+
         actualLineHtml+
         constructionHtml+
